@@ -1110,9 +1110,9 @@ def sdr_hdr_pair(render: Any, *, stops: float = 3.0) -> Tuple[np.ndarray, np.nda
     -------
     (sdr, hdr)
         ``sdr`` is the clipped float32 display image; ``hdr`` is the same shape,
-        linear light.  Its bright end -- the 99.9th percentile of the scene --
-        sits at ``2 ** stops``, so the SDR white ends up ``2 ** stops`` times
-        lower and the gain map carries that much of a boost.
+        linear light. The ungraded scene's 99.9th percentile is the reference
+        for ``2 ** stops``. An eclipse grade retains its relative placement of
+        highlights and shadows against that reference.
 
     Raises
     ------
@@ -1202,11 +1202,17 @@ def sdr_hdr_pair(render: Any, *, stops: float = 3.0) -> Tuple[np.ndarray, np.nda
     if positive.size:
         rank = min(positive.size - 1, int(0.999 * (positive.size - 1)))
         reference = float(positive[rank])
+    del positive
     if not reference > 0.0 or not float(np.max(sdr)) > 0.0:
         raise MoonlibError(
             "the render has no positive radiance (or a black display image), "
             "so there is nothing to build an HDR rendition from."
         )
+    strength = float(stats.get("eclipse_hdr_strength", 0.0))
+    if strength > 0.0:
+        from .moonview import eclipse_photo_exposure
+
+        linear = eclipse_photo_exposure(linear, strength)
     ceiling = 2.0 ** stops_value
     hdr = np.clip(linear / (reference / ceiling), 0.0, ceiling)
     return sdr.astype(np.float32), hdr.astype(np.float32)

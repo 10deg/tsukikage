@@ -89,6 +89,12 @@ LOLA 补齐：极区仍是 59.2 m 的 LOLA，只是没有立体填缝。
 | `moon_de440_220930.tf` | 20 KB | `IAU_MOON` / `MOON_PA` / `MOON_ME` 参考系链 |
 | `earth_latest_high_prec.bpc` | 5.1 MB | 高精度地球定向参数（岁差、章动、极移） |
 
+站心位置和方位高度在地球定向文件的实际覆盖内使用 `ITRF93`，覆盖外使用
+`IAU_EARTH`。地球定向覆盖独立于行星星历覆盖。NAIF 定期发布含实测段和预测段的
+新文件，可用同名文件替换后重新加载内核。本候选版使用 NAIF 2026-11-30 生成的内核，
+UTC 覆盖为 2000-01-01 至 2027-02-26，末次实测数据对应 2026-11-30。
+[NAIF 文件说明](https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/earth_latest_high_prec.cmt)
+
 ## 长时段内核（`mode='long'`，按需）
 
 | 文件 | 大小 | 作用 |

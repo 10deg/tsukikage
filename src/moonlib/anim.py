@@ -35,7 +35,7 @@ from .caption import stamp_frame, stamp_text
 from .encode import resize_frame, smooth_frame, write_mp4
 from .errors import MoonlibError
 from .models import MoonRenderSettings, Viewpoint
-from .moonview import region_terrain, render_moon, render_region, view_geometry
+from .moonview import eclipse_photo_exposure, region_terrain, render_moon, render_region, view_geometry
 from .observer import Observer
 from .terrain import open_terrain
 from .timeutil import as_time_range, to_utc_iso
@@ -345,6 +345,8 @@ def animation_frames(
     graceful: bool = False,
     render_cancel: Optional[Any] = None,
     viewpoint: Any = Viewpoint.EARTH,
+    geocentric: bool = False,
+    apparent_size: bool = False,
 ) -> Iterator[AnimationFrame]:
     """Render the instants from *start* to *end* inclusive, one frame each.
 
@@ -399,6 +401,11 @@ def animation_frames(
         :func:`moonlib.moonview.view_geometry`.  A far-side animation is the
         virtual-Earth view of the terrain as the lunation turns; see
         :class:`moonlib.models.Viewpoint`.
+    geocentric
+        Place the near-side camera at Earth's centre.
+    apparent_size
+        Keep a fixed angular field. The largest full disk fits at the
+        requested disk fraction and closer views occupy more pixels.
 
     Yields
     ------
@@ -423,13 +430,11 @@ def animation_frames(
     target = _region_request(region)
     site = Observer.from_value(observer)
 
-    def views_for(instants: Sequence[float]) -> list:
-        return [
-            view_geometry(site, float(instant),
-                          earth_albedo=options.earth_geometric_albedo,
-                          viewpoint=viewpoint)
-            for instant in instants
-        ]
+    def view_at(instant: float):
+        return view_geometry(
+            site, float(instant), earth_albedo=options.earth_geometric_albedo,
+            viewpoint=viewpoint, geocentric=geocentric,
+        )
 
     def generator() -> Iterator[AnimationFrame]:
         # Opened once, on the first frame, and handed to every render after it.
@@ -442,7 +447,7 @@ def animation_frames(
         # terrain under the frame changes with it -- which at a grazing sun is
         # visible as shadows that jump between frames.
         if target is not None:
-            run = _region_window(target, views_for(_window_probe(instants)),
+            run = _region_window(target, [view_at(at) for at in _window_probe(instants)],
                                  options, shared)
             if run is not None:
                 shared = run
@@ -451,6 +456,9 @@ def animation_frames(
         # near new Moon it is measured from a couple of pixels -- and the whole
         # picture's brightness steps with it.  See EXPOSURE_SLEW_MAG.
         hint: Optional[float] = None
+        disk_views = [view_at(at) for at in instants] if apparent_size and target is None else []
+        max_radius = max((math.tan(math.radians(view.angular_diameter_deg / 2))
+                          for view in disk_views), default=1.0)
         for index, instant in enumerate(instants):
             if _cancelled(cancel):
                 if not graceful:
@@ -463,19 +471,20 @@ def animation_frames(
             et = float(instant)
             # The same call render_moon makes for itself when no view is given,
             # so a frame is bit-for-bit an independent render of this instant.
-            view = view_geometry(
-                site,
-                et,
-                earth_albedo=options.earth_geometric_albedo,
-                viewpoint=viewpoint,
-            )
+            view = disk_views[index] if disk_views else view_at(et)
+            frame_settings = pinned
+            if disk_views:
+                radius = math.tan(math.radians(view.angular_diameter_deg / 2))
+                frame_settings = replace(
+                    pinned, disk_fraction=options.disk_fraction * radius / max_radius,
+                )
             # A graceful stop must not cut a frame in half; a hard cancel must.
             interrupt = render_cancel if graceful else cancel
             try:
                 if target is None:
                     render = render_moon(
                         view=view,
-                        settings=pinned,
+                        settings=frame_settings,
                         terrain=shared,
                         cancel=interrupt,
                         exposure_hint=hint,
@@ -512,10 +521,17 @@ def animation_frames(
                 # re-decided halfway through it.
                 pinned = _pinned_sampling(options, render.stats)
                 if target is not None:
-                    request = _pinned_request(request, render.stats)
-            anchor = (render.stats or {}).get("exposure_anchor")
-            if isinstance(anchor, (int, float)) and float(anchor) > 0.0:
-                hint = float(anchor)
+                    if not apparent_size:
+                        request = _pinned_request(request, render.stats)
+            stats = render.stats or {}
+            if (stats.get("eclipse") or {}).get("magnitude", 0.0) > 0.0:
+                # A coarse step can leave the umbra in one frame. Meter that
+                # frame for its own illumination before resuming the limit.
+                hint = None
+            else:
+                anchor = stats.get("exposure_anchor")
+                if isinstance(anchor, (int, float)) and float(anchor) > 0.0:
+                    hint = float(anchor)
             yield AnimationFrame(et=et, when_utc=to_utc_iso(et), render=render)
 
     return generator()
@@ -561,7 +577,7 @@ def _linear_frame(item: Any, stops: float = 3.0) -> Any:
     the same reason: without it the gain map is empty and the "HDR" video is the
     SDR video with a different transfer function.
 
-    The tone curve itself is *not* applied: PQ wants linear light.
+    The optional eclipse exposure is applied in linear light before PQ encoding.
 
     Two caveats are worth stating rather than hiding.  The components only
     exist when ``keep_components`` is on (the default), and with
@@ -585,7 +601,9 @@ def _linear_frame(item: Any, stops: float = 3.0) -> Any:
     stats = getattr(render, "stats", None) or {}
     scale = float(stats.get("exposure_scale", 1.0))
     total = np.asarray(sunlit, dtype=np.float64) + np.asarray(earthshine, dtype=np.float64)
-    return total * scale * (2.0 ** float(stops))
+    strength = float(stats.get("eclipse_hdr_strength", 0.0))
+    exposed = eclipse_photo_exposure(total * scale, strength)
+    return exposed * (2.0 ** float(stops))
 
 
 def finish_frame(

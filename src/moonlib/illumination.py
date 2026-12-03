@@ -9,9 +9,8 @@ module, which offers
 * a **scalar API** for single-instant, high-accuracy work (used by
   :func:`moonlib.moon.moon_state`), and
 * an **array API** for scanning (used by the phase finders, the crescent window
-  search and the libration sweep), which evaluates the same physics through
-  vectorised SPICE calls — roughly two orders of magnitude faster than calling
-  the scalar path in a Python loop.
+  search and the libration sweep), which batches geocentric calls and reuses
+  each epoch's station rotation for both bodies.
 """
 
 from __future__ import annotations
@@ -22,9 +21,13 @@ from typing import Tuple
 import numpy as np
 
 from .frames import (
+    _topocentric_from_site,
     angular_separation,
+    earth_fixed_frame,
+    j2000_from_body_fixed,
     observer_bf,
     observer_j2000,
+    observer_zenith,
     surface_intercept,
     topocentric_vector,
 )
@@ -213,10 +216,10 @@ def scan_geometry(
         topocentric quantities are needed; when ``None`` the topocentric arrays
         mirror the geocentric ones.
     with_horizontal
-        Also evaluate topocentric azimuth/elevation for the Moon and the Sun.
-        This is the expensive part (one ``azlcpo`` call per sample) and is
-        skipped by default — the phase finders do not need it.
+        Also evaluate topocentric elevation for the Moon and the Sun.
     """
+    if with_horizontal and observer is None:
+        raise ValueError("with_horizontal=True requires an observer")
     times = np.asarray(ets, dtype=float)
     moon = np.asarray(
         spice.spkpos("MOON", times, "J2000", "NONE", "EARTH")[0], dtype=float
@@ -232,47 +235,36 @@ def scan_geometry(
         2.0 * np.arctan2(kernel_session().constants.moon_radius_km, distance)
     ) * 3600.0
 
+    elevation = sun_elevation = None
     if observer is None:
         topo_phase = geo_phase.copy()
-        site = None
+        moon_app = np.asarray(spice.spkpos("MOON", times, "J2000", "LT+S", "EARTH")[0])
+        sun_app = np.asarray(spice.spkpos("SUN", times, "J2000", "LT+S", "EARTH")[0])
     else:
         observer = Observer.from_value(observer)
-        site = _observer_j2000_array(times, observer)
-        topo_phase = _angle_between(sun - moon, site - moon)
-    topo_illum = 0.5 * (1.0 + np.cos(topo_phase))
-
-    # Apparent elongation (topocentric, light-time and aberration corrected).
-    moon_app = np.asarray(
-        spice.spkpos("MOON", times, "J2000", "LT+S", "EARTH")[0], dtype=float
-    )
-    sun_app = np.asarray(
-        spice.spkpos("SUN", times, "J2000", "LT+S", "EARTH")[0], dtype=float
-    )
-    if site is not None:
-        moon_app = moon_app - site
-        sun_app = sun_app - site
-    elong = _angle_between(moon_app, sun_app)
-
-    elevation = sun_elevation = None
-    if with_horizontal:
-        if observer is None:
-            raise ValueError("with_horizontal=True requires an observer")
-        moon_az_el = np.empty((times.size, 2), dtype=float)
-        sun_az_el = np.empty((times.size, 2), dtype=float)
         obs_bf = observer_bf(observer)
+        site = np.empty_like(moon)
+        moon_app = np.empty_like(moon)
+        sun_app = np.empty_like(sun)
+        if with_horizontal:
+            zenith_bf = observer_zenith(observer)
+            zenith = np.empty_like(site)
         for index, et in enumerate(times):
-            state, _ = spice.azlcpo(
-                "ELLIPSOID", "MOON", float(et), "LT+S", False, True, obs_bf,
-                "EARTH", "IAU_EARTH",
-            )
-            moon_az_el[index] = (math.degrees(state[1]) % 360.0, math.degrees(state[2]))
-            state, _ = spice.azlcpo(
-                "ELLIPSOID", "SUN", float(et), "LT+S", False, True, obs_bf,
-                "EARTH", "IAU_EARTH",
-            )
-            sun_az_el[index] = (math.degrees(state[1]) % 360.0, math.degrees(state[2]))
-        elevation = moon_az_el[:, 1]
-        sun_elevation = sun_az_el[:, 1]
+            et = float(et)
+            frame = earth_fixed_frame(et)
+            rotation = j2000_from_body_fixed(et, frame)
+            site[index] = rotation @ obs_bf
+            moon_app[index], _ = _topocentric_from_site("MOON", et, obs_bf, frame)
+            sun_app[index], _ = _topocentric_from_site("SUN", et, obs_bf, frame)
+            if with_horizontal:
+                zenith[index] = rotation @ zenith_bf
+        topo_phase = _angle_between(sun - moon, site - moon)
+        if with_horizontal:
+            elevation = _elevation_deg(moon_app, zenith)
+            sun_elevation = _elevation_deg(sun_app, zenith)
+
+    topo_illum = 0.5 * (1.0 + np.cos(topo_phase))
+    elong = _angle_between(moon_app, sun_app)
 
     return ScanGeometry(
         ets=times,
@@ -285,8 +277,8 @@ def scan_geometry(
         angular_diameter_arcsec=diameter,
         elevation_deg=elevation,
         sun_elevation_deg=sun_elevation,
-        moon_vector=(moon_app if site is not None else moon),
-        sun_vector=(sun_app if site is not None else sun),
+        moon_vector=(moon_app if observer is not None else moon),
+        sun_vector=(sun_app if observer is not None else sun),
     )
 
 
@@ -299,10 +291,7 @@ def _angle_between(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.arccos(np.clip(num / den, -1.0, 1.0))
 
 
-def _observer_j2000_array(ets: np.ndarray, observer) -> np.ndarray:
-    """Observer ``J2000`` positions over a grid (km), shape ``(n, 3)``."""
-    obs_bf = observer_bf(observer)
-    out = np.empty((ets.size, 3), dtype=float)
-    for index, et in enumerate(ets):
-        out[index] = spice.mxv(spice.pxform("IAU_EARTH", "J2000", float(et)), obs_bf)
-    return out
+def _elevation_deg(vectors: np.ndarray, zenith: np.ndarray) -> np.ndarray:
+    up = np.einsum("ij,ij->i", vectors, zenith)
+    horizontal = np.linalg.norm(np.cross(vectors, zenith), axis=1)
+    return np.degrees(np.arctan2(up, horizontal))

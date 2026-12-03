@@ -22,7 +22,7 @@ const RAW = $('raw');
 const RESULT = $('result');
 const MIN_ZOOM = 1, MAX_ZOOM = 8;
 /** The full disk may be zoomed *out* to see it in its window; close-ups stop at 1. */
-const DISK_MIN_ZOOM = 0.1;
+const DISK_MIN_ZOOM = 0.1, DISK_MAX_ZOOM = 10;
 
 const state = {
   geometry: null,      // last /api/disk response geometry
@@ -57,14 +57,15 @@ const state = {
   labelsOn: false,     // show named landforms on the pictures
   labels: { disk: null, region: null },   // last plans, in frame pixels
   manualMarks: [],     // {id, lon, lat, text}: Ctrl-click anchors, on every view
+  temporaryMark: null, // one display-only lunographic point
+  manualSun: null,     // light source at the last lab reference point
   manualSeq: 0,        // next 标记点 number
   manualLayout: { disk: [], raw: [], proc: [] },  // last painted boxes, frame px
   coord: { disk: null, region: null },  // last pointer coordinate per picture
   diskWhen: null,      // the instant the *displayed* preview was rendered for
+  diskRenderRequest: null,  // the sampling and light settings of that preview
   downloads: { disk: null, raw: null, proc: null },  // what each target last made
-  diskExport: null,    // last full-disk export render: {key, url, geometry}
   diskAbort: null,     // the preview request in flight, aborted by a newer one
-  earthshine: null,    // earthshine block of the last close-up render
   features: null,      // the searchable landform index, fetched once
   moonLang: 'zh',      // the Moon readout's own language
   animationId: null,   // the background animation job being polled, if any
@@ -77,12 +78,11 @@ const state = {
   skySeq: 0,           // guards a stale /api/sky reply
   skyOpen: false,
   eventColumnWidths: {},
-  skyNudgeOpen: false,
   skyCloseupTouched: false, // the reader has chosen the close-up mode themselves
   skyViewLocked: true,  // keep the current axes while time and span change
   eventTable: [],      // rows currently shown by the forecast (and its window)
-  eventWindowBox: null, // {left, top, width, height} of the floating table
-  eventWindowDrag: null,
+  eventWindowBoxes: {},
+  eventForecastDate: '',
   eventImported: false, // the rows came from a CSV, not from the server
   eventVisibleOnly: false, // 筛选可见: only rows above the observer's horizon
   crescentItems: [],   // raw 极低照明度 rows, so the filter can re-render them
@@ -128,7 +128,6 @@ const state = {
   curveHiddenAt: 0,      // suppresses a double-click right after hiding a label
   curveExporting: false, // omit the close-button chrome from the saved PNG
   curvePanels: { style: false, limits: false, animation: false },
-  curveNudgeOpen: false,
   curveWhite: false,     // white chart paper; axes and type turn dark
   curveAnimation: {
     playing: false,
@@ -150,7 +149,6 @@ const state = {
   experimentDrag: null,  // in-progress pan of the experiment chart
   experimentSort: { key: 'time', dir: 1 }, // table sort: column and direction
   experimentSelected: null, // row clicked in the table, marked on the chart
-  experimentStepOpen: false,
   birthdaySeq: 0,
   birthdayBusy: false,
   birthdayResults: [],
@@ -168,19 +166,13 @@ const state = {
   nakedEyeImages: null,     // {first, second, width, height, time, sites}
   nakedEyeBusy: false,
   nakedEyeSeq: 0,
-  calculatorInitialized: false,
-  calculatorInfo: null,
   calculatorResult: null,
-  calculatorInfoSeq: 0,
   calculatorQuerySeq: 0,
   calculatorBusy: false,
   calculatorTarget: 'age',
-  calculatorSplit: 27,
   calculatorColumnWidths: {},
-  calculatorSplitDrag: null,
-  calculatorSelected: null,
   experimentRangeOpen: false,
-  procImageTab: 'imaging', // 成像模拟 / 后期处理 / 3D模型 in the processing group
+  procImageTab: 'imaging', // 成像模拟 / 后期处理
   rawComponent: null,  // component the geometry pane currently shows
   rawRenderId: null,   // render the geometry pane was made from
   processRunning: false, // one /api/process at a time; later moves coalesce
@@ -230,7 +222,7 @@ const LAND_CLASSES = [
   { key: 'albedo',       zh: '反照率特征',           en: 'Albedo feature',       color: '#c9c9dc' },
   { key: 'statio',       zh: '着陆点',               en: 'Statio',               color: '#e9a86b' },
   { key: 'dome',         zh: '穹丘',         en: 'Dome',                 color: '#c9b98a' },
-  { key: 'pit',          zh: 'Lunar pits',           en: 'Lunar pit',            color: '#9fd0c0' },
+  { key: 'pit',          zh: '坑洞',           en: 'Lunar pit',            color: '#9fd0c0' },
   { key: 'pyroclastic',  zh: '火成碎屑', en: 'Pyroclastic',        color: '#d9a0b4' },
   { key: 'imp',          zh: '不规则月海斑块',  en: 'Irregular mare patch', color: '#bcd0a0' },
   { key: 'impact',       zh: '撞击闪光',    en: 'NELIOTA impact',       color: '#f0c0a0' },
@@ -349,6 +341,7 @@ function arcsecText(arcsec, digits = 1) {
 function setStatus(text, kind) {
   const el = $('status');
   el.textContent = text;
+  el.title = text;
   // The class list is rebuilt rather than appended to: writing className
   // outright used to drop the ones the markup gave it, and the line floated out
   // of place after the first message.  `status-line` is the layout, `status`
@@ -357,13 +350,17 @@ function setStatus(text, kind) {
 }
 function busy(id, on) { $(id).classList.toggle('on', on); }
 
-async function post(path, body, signal) {
-  const response = await fetch(path, {
+function postResponse(path, body, signal) {
+  return fetch(path, {
     signal,
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+}
+
+async function post(path, body, signal) {
+  const response = await postResponse(path, body, signal);
   const payload = await response.json();
   if (!response.ok || payload.error) throw new Error(payload.error || response.statusText);
   return payload;
@@ -572,25 +569,15 @@ function selectionPayload() {
   clampSelectionInPlace();
   const s = state.selection;
   if (!s) return null;
-  const ground = state.view3d ? selectionGroundBox() : null;
+  const ground = selectionCorrected() && !selectionEllipse() ? selectionGroundBox() : null;
   return {
     lon: s.lon,
     lat: s.lat,
     fov_radius_arcsec: selectionArcsec(),
     rotation_deg: s.rotationDeg || 0,
-    // The mesh uses the same rectangle as the close-up; the region endpoint
-    // ignores this extra key, the 3D endpoint needs it to reconstruct the
-    // selection's true aspect.
     aspect: shapeAspect(),
-    // On the 3D globe the box is a fixed tangent-plane rectangle; hand the
-    // exporter that exact ground box so its four sides are the drawn ones.
     ...(ground ? { ground_box: [ground.x0, ground.x1, ground.y0, ground.y1] } : {}),
-    // The irregular preimage of a ground rectangle.  The server rebuilds the
-    // exact same shape from the same numbers; this flag is what tells it to.
     corrected: selectionCorrected(),
-    // A round model from an elliptical patch.  The ground radius is carried
-    // explicitly: the server must not infer it from the *sky* angle, which
-    // near the limb describes a much larger patch.
     ellipse: selectionEllipse(),
     radius_fraction: s.radiusFraction,
   };
@@ -619,6 +606,13 @@ function earthshinePayload() {
   };
 }
 
+function eclipsePhotoPayload() {
+  return {
+    eclipse_photo_hdr: $('eclipse-photo-hdr').checked,
+    eclipse_photo_strength: (num('eclipse-photo-strength') ?? 100) / 100,
+  };
+}
+
 /** The optical knobs that describe the *light*, as one block.
  *
  *  They travel together because they all belong to the frame rather than to
@@ -636,6 +630,7 @@ function lightPayload() {
     roughness_deg: rough === null || rough < 0 ? 0 : rough,
     surface_texture: !$('surface-texture') || $('surface-texture').value !== 'relief',
     terrain_denoise: Number(($('terrain-denoise') || {}).value) || 0,
+    ...eclipsePhotoPayload(),
     earthshine: earthshinePayload(),
   };
 }
@@ -774,7 +769,7 @@ const OUTPUT_FIELDS = [
   'out-kmpx-preset', 'out-kmpx', 'photometric-model', 'sun-samples',
   'roughness', 'sky-ambient', 'earthshine-gain', 'earth-geometric-albedo',
   'earth-samples', 'earthshine-tint', 'surface-texture', 'terrain-denoise',
-  'out-samples', 'parallel', 'light-advanced',
+  'out-samples', 'parallel', 'shadow-steps', 'light-advanced',
 ];
 
 /** 成像模拟: the light before it reaches the sensor. */
@@ -810,6 +805,7 @@ const LABEL_FIELDS = [
   'outline-style', 'outline-width', 'outline-color',
   'label-outline', 'label-text-follow', 'label-round-outline', 'label-linear-outline',
   'label-mountain-outline',
+  'label-terminator-priority', 'terminator-min', 'terminator-max',
 ];
 
 /** The current instant as the wall clock of the page's own time zone. */
@@ -854,9 +850,9 @@ function addMonths(timestamp, delta) {
   const day = date.getUTCDate();
   date.setUTCDate(1);
   date.setUTCMonth(date.getUTCMonth() + delta);
-  const last = new Date(Date.UTC(
-    date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
-  date.setUTCDate(Math.min(day, last));
+  const end = new Date(date);
+  end.setUTCMonth(date.getUTCMonth() + 1, 0);
+  date.setUTCDate(Math.min(day, end.getUTCDate()));
   return date.getTime();
 }
 
@@ -864,10 +860,10 @@ function addMonths(timestamp, delta) {
  *
  * Lower case ``m`` is **minutes** and upper case ``M`` is **months**, which is
  * the only way the two can be told apart at a glance; ``w`` is weeks, ``y``
- * years.  The two rows that nudge a *range* use the coarse units (w/M/y/10y)
- * and the two that nudge an observing instant use the fine ones (m/h/d). */
+ * years. Range controls use coarse units such as weeks, while the observing
+ * clock can also step by a single second. */
 function parseStep(step) {
-  const match = /^([+-]?)(\d+)([mhdwMy])$/.exec(String(step || ''));
+  const match = /^([+-]?)(\d+)([smhdwMy])$/.exec(String(step || ''));
   if (!match) return null;
   return {
     amount: Number(match[2]) * (match[1] === '-' ? -1 : 1),
@@ -890,25 +886,21 @@ function shiftInstant(value, step, withSeconds = false) {
   } else if (unit === 'y') {
     next = addMonths(base, 12 * amount);
   } else {
-    const milliseconds = { m: 60000, h: 3600000, d: 86400000, w: 604800000 }[unit];
+    const milliseconds = { s: 1000, m: 60000, h: 3600000, d: 86400000, w: 604800000 }[unit];
     if (!milliseconds) return null;
     next = base + amount * milliseconds;
   }
-  return new Date(next).toISOString().slice(0, withSeconds ? 19 : 16);
+  const date = new Date(next);
+  if (!(date.getUTCFullYear() >= 1 && date.getUTCFullYear() <= 9999)) return null;
+  return date.toISOString().slice(0, withSeconds ? 19 : 16);
 }
 
-/** Move the observer's instant by one nudge step: ``-1m``/``+1h``/``+1d``/``+1M``.
- *
- * The four sizes are the four a reader actually reaches for: a minute to walk
- * the terminator across a feature, an hour and a day to follow the phase, and a
- * calendar month to jump a lunation. */
-function nudgeTime(step) {
+/** Step a segment of the observer's wall clock, carrying into adjacent units. */
+function stepObservationTime(unit, amount) {
   const field = $('when');
   if (!field) return;
-  const next = shiftInstant(field.value || wallClockNow(), step, true);
-  if (!next) return;
-  setWhenField(next);
-  setStatus(`时间 ${step} → ${field.value}`);
+  const next = shiftInstant(field.value || wallClockNow(), `${amount}${unit}`, true);
+  if (next) setWhenField(next);
 }
 
 /** Move a whole range: the fields it names, together, so nothing else changes.
@@ -942,6 +934,9 @@ function wireRangeNudges() {
     'anim-start': { ids: ['anim-start'], label: '动画开始' },
     'anim-end': { ids: ['anim-end'], label: '动画结束' },
     'experiment': { ids: ['experiment-start', 'experiment-end'], label: '实验范围' },
+    'birthday': { ids: ['birthday-when'], label: '生日时间' },
+    'naked-eye': { ids: ['naked-eye-time'], label: '裸眼 3D 时间' },
+    'calc-landform': { ids: ['calc-landform-start', 'calc-landform-end'], label: '观测窗口' },
   };
   for (const button of document.querySelectorAll('[data-nudge]')) {
     const range = ranges[button.dataset.range];
@@ -953,6 +948,7 @@ function wireRangeNudges() {
       // experiment's nudge row moves both ends together, so it re-asks too.
       if (range.ids.some((id) => id.startsWith('anim-'))) refreshAnimationPlan();
       if (range.ids.includes('experiment-start')) autoRefreshExperiment();
+      if (button.dataset.range === 'naked-eye') refreshNakedEyeInfo();
     });
   }
 }
@@ -984,12 +980,18 @@ function wireAnimKmPx() {
   });
 }
 
-/** Write the observer's instant and let the page react as if it were typed. */
-function setWhenField(value) {
+/** Keep alternate clock controls in sync without requesting a render. */
+function writeWhenField(value) {
   const field = $('when');
   if (!field) return;
   field.value = value;
-  field.dispatchEvent(new Event('change'));
+  field.dispatchEvent(new Event('observation-time-changed'));
+}
+
+/** Write the observer's instant and let the page react as if it were typed. */
+function setWhenField(value) {
+  writeWhenField(value);
+  $('when')?.dispatchEvent(new Event('change'));
 }
 
 /** 同步设备时间: the instant now, in the time zone the field beside it names. */
@@ -1000,36 +1002,11 @@ function syncDeviceTime() {
   setStatus(`已同步设备时间：${$('when').value}（UTC${offset >= 0 ? '+' : ''}${offset}）`);
 }
 
-/** Redraw the earthshine line after a control changed.
- *
- * The ephemeris numbers arrive with the next render, so this keeps the *last
- * reported* block rather than describing the controls back at the reader: the
- * line belongs to the picture, and blanking it on every keystroke would make
- * it look like part of the form.  Before the first render there is nothing to
- * keep, and the line is empty. */
 function updateEarthshineInfo() {
-  const reported = state.earthshine ||
-    (state.geometry && state.geometry.earthshine);
-  describeEarthshine(reported || earthshinePayload(), state.geometry || {});
+  describeEarthshine(state.geometry?.earthshine, state.geometry);
 }
 
-/** The earthshine line: the two magnitudes that describe the light, in the
- *  full disk's own footer.
- *
- *  It used to be a footnote under 模拟设置, which put a measurement of the
- *  *frame* in the middle of the controls that produced it.  The old line also
- *  carried the ratio, the Earth's phase angle, its illuminated fraction, the
- *  gain and the tint; the ratio is one more number to read past, and the rest
- *  are inputs the reader typed or that the picture already shows.
- *
- *  **地照亮度 is the Moon's night side, not the Earth.**  The number this line
- *  prints is the apparent magnitude of the earthshine-lit part of the Moon as
- *  it appears in *our* sky (``earthshine_apparent_magnitude``); it was
- *  mislabelled for a round with the magnitude of the Earth in the Moon's sky,
- *  which is a different quantity about a different body.  The Earth's own
- *  magnitude is not printed anywhere -- it is the *source* of the earthshine,
- *  and it is a property of the sky rather than of the picture.
- */
+/** Report the apparent magnitude of the Moon’s earthlit night side. */
 function describeEarthshine(block, context) {
   const el = $('disk-info-earthshine');
   if (!el) return;
@@ -1045,8 +1022,12 @@ function describeEarthshine(block, context) {
   // typed, so it is not repeated here.
   const magnitude = Number(ctx.moon_magnitude);
   if (Number.isFinite(magnitude)) parts.push(`月球亮度 ${magnitude.toFixed(2)} mag`);
-  const ashen = Number(block.earthshine_apparent_magnitude);
-  if (Number.isFinite(ashen)) parts.push(`地照亮度 ${ashen.toFixed(2)} mag`);
+  const ashen = block.earthshine_apparent_magnitude;
+  const gain = Number(block.earthshine_gain ?? 1);
+  if (Number.isFinite(ashen) && gain > 0) {
+    const magnitude = ashen - 2.5 * Math.log10(gain);
+    parts.push(`地照亮度 ${magnitude.toFixed(2)} mag` + (gain > 1 ? ` (增益 ${gain})` : ''));
+  }
   el.textContent = parts.join('　');
   el.title = ctx.viewpoint === 'far_side'
     ? '月背视角：地照来自与真实地球关于月心对称的假想地球，它的相位与真实地球互补。'
@@ -1388,15 +1369,9 @@ function effectiveSelectionArcsec() {
 function effectiveSelectionAspect() {
   if (!state.selection) return 1;
   clampSelectionInPlace();
-  if (selectionEllipse()) {
-    if (!selectionCorrected()) return shapeAspect();
-    const bounds = selectionEllipseSkyBounds();
-    return bounds ? bounds.halfV / bounds.halfU : shapeAspect();
-  }
   if (!selectionCorrected()) return shapeAspect();
-  const bounds = correctedSkyBounds();
-  if (!bounds) return shapeAspect();
-  return bounds.halfV / bounds.halfU;
+  const ground = selectionGroundBox();
+  return ground ? (ground.y1 - ground.y0) / (ground.x1 - ground.x0) : shapeAspect();
 }
 
 /** The corrected selection boundary, split into visible segments.
@@ -1407,49 +1382,50 @@ function effectiveSelectionAspect() {
  * connected across the disk with a jump.  ``closed`` is true only when the
  * whole loop is visible.
  */
-function correctedBoundarySegments() {
-  const ground = selectionGroundBox();
+function projectGroundPoint(camera, x, y, geom = diskGeom(), basis = cameraBasis(geom)) {
+  const point = groundSurfacePoint(camera, x, y);
+  if (!point || dot3(point, camera.origin) < camera.radiusKm ** 2) return null;
+  const n = point.map(value => value / camera.radiusKm);
+  const { k, s } = cameraScale(geom);
+  const divisor = 1 + k * dot3(n, basis.forward);
+  return {
+    x: geom.cx + geom.radius * s * dot3(n, basis.right) / divisor,
+    y: geom.cy - geom.radius * s * dot3(n, basis.up) / divisor,
+  };
+}
+
+function correctedBoundarySegments(ground = selectionGroundBox()) {
   if (!ground) return null;
   const { camera, x0, x1, y0, y1 } = ground;
   const geom = diskGeom();
+  const basis = cameraBasis(geom);
+  const corners = [[x0, y1], [x1, y1], [x1, y0], [x0, y0]];
   const segments = [];
-  let current = [];
-  let breaks = 0;
-  const finish = () => {
-    if (current.length >= 2) segments.push(current);
-    current = [];
-  };
-  const take = (x, y) => {
-    const point = groundSurfacePoint(camera, x, y);
-    if (!point) { breaks += 1; finish(); return; }
-    const radius = Math.hypot(point[0], point[1], point[2]);
-    const [lon, lat] = lonLatFromVector([
-      point[0] / radius, point[1] / radius, point[2] / radius,
-    ]);
-    const projected = projectSelenographic(lon, lat, geom);
-    if (projected.far) { breaks += 1; finish(); return; }
-    current.push({ x: projected.x, y: projected.y });
-  };
-  // One edge at a time: interleaving the four edges would draw a zig-zag
-  // through the selection instead of its outline.
-  for (let index = 0; index <= 256; index += 1) {
-    take(x0 + (x1 - x0) * index / 256, y0);
+  const edges = [];
+  let closed = true;
+  for (let side = 0; side < corners.length; side += 1) {
+    const [ax, ay] = corners[side];
+    const [bx, by] = corners[(side + 1) % corners.length];
+    const edge = [];
+    let segment = [];
+    for (let i = 0; i <= 128; i += 1) {
+      const t = i / 128;
+      const point = projectGroundPoint(camera, ax + (bx - ax) * t, ay + (by - ay) * t, geom, basis);
+      if (point) segment.push(point);
+      else {
+        closed = false;
+        if (segment.length > 1) edge.push(segment);
+        segment = [];
+      }
+    }
+    if (segment.length > 1) edge.push(segment);
+    edges.push(edge);
+    segments.push(...edge);
   }
-  for (let index = 1; index <= 256; index += 1) {
-    take(x1, y0 + (y1 - y0) * index / 256);
-  }
-  for (let index = 1; index <= 256; index += 1) {
-    take(x1 - (x1 - x0) * index / 256, y1);
-  }
-  for (let index = 1; index < 256; index += 1) {
-    take(x0, y1 - (y1 - y0) * index / 256);
-  }
-  finish();
-  if (!segments.length) return null;
-  return {
-    segments,
-    closed: breaks === 0 && segments.length === 1 && segments[0].length >= 3,
-  };
+  return segments.length ? {
+    segments, edges, closed,
+    corners: corners.map(([x, y]) => projectGroundPoint(camera, x, y, geom, basis)),
+  } : null;
 }
 
 /** A point on the Moon, in the disk frame, without the far-side mirror.
@@ -1514,7 +1490,8 @@ function selectionGroundEllipse(rotationDeg) {
   const cosDelta = Math.max(-1, Math.min(1, dot3(camera.up0, sub)));
   const delta = Math.acos(cosDelta);
   // The farthest point of the patch must satisfy cos(delta + asin(r/R)) >= 0.
-  let maxDelta = Math.acos(Math.min(1, Math.max(0, far / camera.radiusKm)));
+  const limb = Math.acos(camera.radiusKm / camera.distance);
+  let maxDelta = Math.max(0, limb - Math.asin(far / camera.radiusKm));
   // Safety net for a selection loaded or typed without going through the
   // centre clamp: shrink the patch to the visible cap rather than let part of
   // it cross the limb.  The 3D globe has no such cap -- the patch may cross
@@ -1522,12 +1499,11 @@ function selectionGroundEllipse(rotationDeg) {
   // entirely in that view.
   let shrink = 1;
   if (!state.view3d && delta > maxDelta + 1e-12 && far > 0) {
-    const limit = camera.radiusKm * Math.max(0, cosDelta) * (1 - 1e-9);
+    const limit = camera.radiusKm * Math.sin(Math.max(0, limb - delta)) * (1 - 1e-9);
     shrink = Math.min(1, limit / far);
     halfW *= shrink;
     halfH *= shrink;
     far *= shrink;
-    maxDelta = Math.acos(Math.min(1, Math.max(0, far / camera.radiusKm)));
   }
   if (state.view3d) maxDelta = Math.PI;
   return {
@@ -1773,7 +1749,7 @@ function ellipseBoundarySegments() {
 /** One closed boundary, or null when the loop is not fully visible. */
 function correctedBoundaryPixels() {
   const boundary = correctedBoundarySegments();
-  return boundary && boundary.closed ? boundary.segments[0] : null;
+  return boundary && boundary.closed ? boundary.segments.flat() : null;
 }
 
 /* ── the camera, and the projection both halves have to agree on ───────────
@@ -1941,6 +1917,21 @@ function regionCamera() {
 function regionPixelToLonLat(px, py) {
   const cam = regionCamera();
   if (!cam) return null;
+  const ground = state.regionInfo.ground_projection;
+  if (ground) {
+    const [x0, x1, y0, y1] = ground.bounds_km;
+    const x = (x0 + x1) / 2 + (px - (cam.width - 1) / 2) * ground.km_per_pixel;
+    const y = (y0 + y1) / 2 + ((cam.height - 1) / 2 - py) * ground.km_per_pixel;
+    const u = (2 * x - x0 - x1) / (x1 - x0);
+    const v = (2 * y - y0 - y1) / (y1 - y0);
+    if (Math.abs(u) > 1 || Math.abs(v) > 1 || (ground.ellipse && u * u + v * v > 1)) return null;
+    const point = groundSurfacePoint({
+      radiusKm: ground.radius_km, up0: ground.up, u: ground.u, v: ground.v,
+    }, x, y);
+    if (!point || dot3(point, cam.origin) <= ground.radius_km ** 2) return null;
+    const [lon, lat] = lonLatFromVector(point);
+    return { lon, lat };
+  }
   const column = (px - 0.5 * (cam.width - 1)) * cam.pixelScale;
   const row = (0.5 * (cam.height - 1) - py) * cam.pixelScale;
   const direction = unit3([
@@ -1970,6 +1961,20 @@ function regionLonLatToPixel(lonDeg, latDeg) {
   const cam = regionCamera();
   if (!cam) return null;
   const point = moonVector(lonDeg, latDeg).map((value) => value * cam.radiusKm);
+  const ground = state.regionInfo.ground_projection;
+  if (ground) {
+    if (dot3(point, cam.origin) <= cam.radiusKm ** 2 || dot3(point, ground.up) <= 0) return null;
+    const [x0, x1, y0, y1] = ground.bounds_km;
+    const x = dot3(point, ground.u);
+    const y = dot3(point, ground.v);
+    const u = (2 * x - x0 - x1) / (x1 - x0);
+    const v = (2 * y - y0 - y1) / (y1 - y0);
+    if (ground.ellipse && u * u + v * v > 1) return null;
+    return {
+      x: (cam.width - 1) / 2 + (x - (x0 + x1) / 2) / ground.km_per_pixel,
+      y: (cam.height - 1) / 2 - (y - (y0 + y1) / 2) / ground.km_per_pixel,
+    };
+  }
   if (dot3(point, cam.origin) <= 0) return null;
   const offset = [
     point[0] - cam.origin[0], point[1] - cam.origin[1], point[2] - cam.origin[2],
@@ -2249,7 +2254,7 @@ function scheduleGlobeDraw() {
 function globeTextureKey() {
   const when = whenPayload();
   return `${when.at || ''}|${when.tz_offset_hours}|` +
-    `${when.observer.lat}|${when.observer.lon}`;
+    `${when.observer.lat}|${when.observer.lon}|${JSON.stringify(state.diskRenderRequest?.manual_sun)}`;
 }
 
 async function syncGlobeTexture() {
@@ -2266,6 +2271,9 @@ async function syncGlobeTexture() {
     lat: String(when.observer.lat),
     lon: String(when.observer.lon),
   });
+  if (state.diskRenderRequest?.manual_sun) {
+    query.set('manual_sun', JSON.stringify(state.diskRenderRequest.manual_sun));
+  }
   try {
     const response = await fetch('/api/globe-texture?' + query.toString());
     if (!response.ok) throw new Error(await response.text());
@@ -2293,18 +2301,24 @@ async function syncGlobeTexture() {
 }
 
 function drawGlobe3d() {
+  if (views.disk.transformTarget) { $('disk-photo').hidden = true; DISK.style.visibility = ''; }
   const ctx = DISK.getContext('2d');
   const width = DISK.width;
   const height = DISK.height;
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = '#07090d';
-  ctx.fillRect(0, 0, width, height);
+  const workspace = Boolean(views.disk.transformTarget);
+  if (workspace) ctx.clearRect(0, 0, width, height);
+  else {
+    ctx.fillStyle = '#07090d';
+    ctx.fillRect(0, 0, width, height);
+  }
   if (!state.globe3dInit && state.geometry) {
     state.globe3d.lon = Number(state.geometry.libration_lon_deg) || 0;
     state.globe3d.lat = Number(state.geometry.libration_lat_deg) || 0;
     state.globe3dInit = true;
   }
   const radius = globe3dRadius();
+  if (workspace) drawDiskHalo(radius / Math.min(width, height));
   const cx = width / 2;
   const cy = height / 2;
   const texture = state.globeTexture;
@@ -2353,9 +2367,12 @@ function drawGlobe3d() {
     for (let x = x0; x < x1; x += 1) {
       const nx = ((x + 0.5) - cx) / radius;
       const offset = (y * width + x) * 4;
-      data[offset + 3] = 255;
       const rho2 = nx * nx + ny * ny;
-      if (rho2 > 1) continue;
+      if (rho2 > 1) {
+        if (!workspace) data[offset + 3] = 255;
+        continue;
+      }
+      data[offset + 3] = 255;
       const nz = Math.sqrt(Math.max(0, 1 - rho2));
       const vx = nx * east[0] + ny * north[0] + nz * up[0];
       const vy = nx * east[1] + ny * north[1] + nz * up[1];
@@ -2425,7 +2442,83 @@ function setView3d(on) {
     syncGlobeTexture();
     setStatus('3D 预览');
   }
+  fitDiskFrame();
   drawDisk();
+}
+
+/** Scatter light from the sunlit phase over the preview and the surrounding sky. */
+function drawDiskHalo(radiusFraction) {
+  const canvas = $('disk-halo-layer');
+  if (!canvas) return;
+  const geom = diskGeomFor(1, 1);
+  const g = state.geometry || {};
+  let fraction = Number(g.illuminated_percent) / 100;
+  const lon = Number(g.sub_solar_lon_deg);
+  const lat = Number(g.sub_solar_lat_deg);
+  canvas.hidden = !geom || !state.diskImage || !(radiusFraction > 0)
+    || $('disk-halo')?.getAttribute('aria-pressed') !== 'true';
+  if (canvas.hidden) return;
+  let angle = Number(g.bright_limb_position_angle_deg || 0) * Math.PI / 180;
+  if (Number.isFinite(lon) && Number.isFinite(lat)) {
+    const sun = moonVector(lon, lat);
+    if (state.view3d) {
+      const { up, east, north } = globe3dBasis(state.globe3d.lon, state.globe3d.lat);
+      fraction = (1 + dot3(sun, up)) / 2;
+      angle = Math.atan2(dot3(sun, east), dot3(sun, north));
+    } else {
+      const { right, up } = cameraBasis(geom);
+      angle = Math.atan2(dot3(sun, right), dot3(sun, up));
+    }
+  }
+  if (state.diskMirror === 'horizontal') angle = -angle;
+  if (state.diskMirror === 'vertical') angle = Math.PI - angle;
+  if (!(fraction > 0.0001)) { canvas.hidden = true; return; }
+  // Compress the magnitude-to-flux response for the preview. A freely
+  // rotated globe uses its own visible phase in place of the observer's magnitude.
+  const magnitude = g.moon_magnitude;
+  const brightness = !state.view3d && Number.isFinite(magnitude)
+    ? 10 ** (-.10 * (magnitude + 12.73)) : Math.sqrt(fraction);
+  const opacity = Math.min(.33, .30 * brightness);
+  const key = [fraction, angle, radiusFraction, opacity].join('|');
+  if (canvas.dataset.phase === key) return;
+  canvas.dataset.phase = key;
+  const size = 512;
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const centre = size / 2;
+  const radius = radiusFraction * size / 2;
+  // Paint only the blurred shadow of the illuminated shape. Offset the
+  // emitting path itself offscreen so its silhouette never covers the image.
+  ctx.save();
+  ctx.translate(centre - 2 * size, centre);
+  ctx.shadowOffsetX = 2 * size;
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  phaseShape(fraction, angle, radius).forEach(([x, y], index) => {
+    if (index) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+  });
+  ctx.closePath();
+  ctx.shadowBlur = radius * .75;
+  ctx.shadowColor = `rgba(194, 210, 235, ${opacity})`;
+  ctx.fill();
+  ctx.restore();
+}
+
+const DISK_DISPLAY_TOGGLES = ['disk-halo', 'disk-angular-scale'];
+
+function toggleDiskDisplay(id) {
+  const button = $(id);
+  button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') !== 'true'));
+  if (id === 'disk-angular-scale') fitCanvas(views.disk);
+  drawDisk();
+}
+
+function centreDisk(resetZoom = false) {
+  const view = views.disk;
+  view.panX = view.panY = 0;
+  if (resetZoom) view.zoom = 1;
+  fitCanvas(view, true);
+  if (view.zoom === 1) applyZoom(view);
 }
 
 function drawDisk() {
@@ -2436,9 +2529,17 @@ function drawDisk() {
     drawMagnifier();
     return;
   }
+  drawDiskHalo(Number(state.geometry?.disk_radius_fraction));
+  if (!state.view3d && views.disk.transformTarget) {
+    const photo = $('disk-photo');
+    photo.hidden = !state.diskImage || state.diskImage.naturalWidth <= DISK_CANVAS_LIMIT;
+    photo.style.filter = !photo.hidden && diskSmoothPx() > 0
+      ? `blur(${diskSmoothPx() * views.disk.fitW * views.disk.zoom / state.diskImage.naturalWidth}px)` : '';
+    DISK.style.visibility = $('disk-photo').hidden ? '' : 'hidden';
+  }
   const ctx = DISK.getContext('2d');
   ctx.clearRect(0, 0, DISK.width, DISK.height);
-  if (state.diskImage) {
+  if (state.diskImage && (!views.disk.transformTarget || $('disk-photo').hidden)) {
     // 边缘平滑 rides on the draw, so the names and the selection below are not
     // caught by it -- and the canvas a save is composed from is not this one.
     const smooth = diskSmoothPx();
@@ -2473,8 +2574,6 @@ function syncOverlay() {
 }
 
 /* The rotate handle, in CSS pixels on screen. */
-const HANDLE_RADIUS = 8;
-const HANDLE_GAP = 20;
 
 /* Locking is only meaningful once the camera is fully specified, because the
    locked size *is* the camera's field of view. */
@@ -2591,11 +2690,6 @@ function boxGeometry() {
   const { radius } = diskGeom();
   const centre = lonLatToPixel(s.lon, s.lat);
   if (!centre) return null;
-  // The handles stay on the ordinary sky box even while the corrected
-  // preimage is being drawn.  Using the corrected effective extent here made a
-  // rotation or an edge drag feed its own output back into the next frame, so
-  // the box jumped away from the pointer.  The corrected shape is still drawn
-  // separately; only its handles are anchored to the box the reader drags.
   const aspect = shapeAspect();
   const full = (state.geometry.angular_diameter_deg / 2) * 3600;
   const shortArcsec = s.radiusFraction * full;
@@ -2610,9 +2704,6 @@ function boxGeometry() {
   return {
     centre, halfW, halfH,
     rotation: (s.rotationDeg || 0) * Math.PI / 180,
-    handleRadius: HANDLE_RADIUS,
-    // The handle sits above the top edge, clear of the corner ticks.
-    handleDistance: halfH + HANDLE_GAP,
   };
 }
 
@@ -2697,9 +2788,7 @@ function updateDownloadLink() {
 //: and the server renders it -- so the only ceiling is the one the server
 //: publishes as a memory guard, not a clamp the page applies quietly.
 const LIMITS = {
-  //: The preview's own cap.  It is re-rendered on every change of time or
-  //: place, so the menu tops out at 3000 px; the server publishes the same cap
-  //: and anything finer would stop feeling like a preview.
+  // The fixed interpolation preset; native and Hi sizes come from /api/health.
   preview_px: 3000,
   output_px: 10000,
   //: The full disk has its own ceiling, far above the preview's: it is rendered
@@ -2726,6 +2815,7 @@ const LIMITS = {
   //: What the host reports, so the 并行数 field cannot promise more threads
   //: than the machine has.  Filled in from /api/health.
   cpu_count: 8,
+  auto_band_workers: null,
   //: What /api/health said about the elevation products (see dataSources.js
   //: section below).  Null until the first reply.
   data_sources: null,
@@ -2759,41 +2849,172 @@ function clampPx(value, low, high) {
   return Math.max(low, Math.min(high, Math.round(number)));
 }
 
-/** The whole-disk preview size the user typed, inside the server's cap. */
+function pyramidPreviewPixels() {
+  return LIMITS.disk_preview?.native_px || 2300;
+}
+
 function previewPixels() {
-  return clampPx(num('preview-px') || 1000, 240, LIMITS.preview_px);
+  const choice = $('preview-preset')?.value || '';
+  if (choice === 'native') return pyramidPreviewPixels();
+  const width = Number(choice.replace(/^hi-/, ''));
+  if (width >= 3000 && previewPresetMode(choice)) return width;
+  return clampPx(num('preview-px') || 1000, 240, pyramidPreviewPixels());
 }
 
-/** Is the save menu asking for the picture the preview already carries? */
-function nativeSaveWanted(selectId) {
-  const select = $(selectId);
-  return !!select && select.value === 'native';
-}
-
-/** The size the *saved* full disk is rendered at -- its own number, up to the
- *  server's much higher ceiling for this one picture.  "原始分辨率" is the
- *  preview's own frame: nothing is re-rendered, the file is that picture. */
-function diskPixels() {
-  if (nativeSaveWanted('disk-preset') && state.diskImage) {
-    return state.diskImage.width;
+function previewPresetMode(choice) {
+  if (choice === 'native') return 'native';
+  const width = Number(choice.replace(/^hi-/, ''));
+  if (choice.startsWith('hi-')) {
+    return width > pyramidPreviewPixels() && LIMITS.disk_preview?.hi?.[width] ? 'hi' : null;
   }
-  return clampPx(num('disk-px') || 2400, 240, LIMITS.disk_px);
+  if (width > 0 && width <= pyramidPreviewPixels()) return 'pyramid';
+  return width === 3000 ? 'upscaled' : null;
 }
 
-/* ── the two resolution pickers ────────────────────────────────────────────
- *
- * A preset menu and a field you can type in, which is what the two disk
- * resolutions are: `<input list=…>` looked like neither -- a datalist shows no
- * arrow until you type, so the menu was invisible and the field looked like the
- * only way in.  The `<select>` is the menu; the text field is the number the
- * rest of the page reads, and it appears when 自定义 is picked.
- */
+function diskPreviewMode() {
+  return previewPresetMode($('preview-preset').value) || 'pyramid';
+}
+
+function syncDiskPreviewModes(modes) {
+  if (!modes) return;
+  LIMITS.disk_preview = modes;
+  const preset = $('preview-preset');
+  for (const option of preset.options) {
+    const mode = previewPresetMode(option.value);
+    const width = Number(option.value.replace(/^hi-/, ''));
+    option.disabled = !mode;
+    if (option.value.startsWith('hi-')) {
+      option.title = width <= pyramidPreviewPixels() ? '当前金字塔支持普通档位'
+        : mode ? `${modes.hi[width]} km/px` : '本地全球 DEM 分辨率不足';
+    } else if (width >= 3000) {
+      option.hidden = width > 3000 && !mode;
+      option.title = !mode ? '超过当前金字塔原始分辨率' : mode === 'upscaled' ? '插值放大' : '';
+    }
+  }
+  const choice = preset.value;
+  const ordinary = choice.replace(/^hi-/, '');
+  if (choice && !previewPresetMode(choice)) {
+    preset.value = choice.startsWith('hi-') && Number(ordinary) <= pyramidPreviewPixels()
+      ? ordinary : 'native';
+  }
+  const input = $('preview-px');
+  input.title = `双击可输入预览分辨率，上限 ${pyramidPreviewPixels()} px`;
+  input.value = String(previewPixels());
+}
+
+let resolutionToastTimer;
+function showResolutionToast(message) {
+  const toast = $('resolution-toast');
+  if (!toast) return;
+  clearTimeout(resolutionToastTimer);
+  toast.textContent = message;
+  toast.hidden = false;
+  resolutionToastTimer = setTimeout(() => { toast.hidden = true; }, 3000);
+}
+
+function nativeSaveWanted(selectId) {
+  return $(selectId)?.value === 'native';
+}
+
+function diskFrameWidth() {
+  return state.diskWidth || state.diskImage?.width || previewPixels();
+}
+
+function diskPixels() {
+  const current = diskFrameWidth();
+  if (nativeSaveWanted('disk-preset')) return current;
+  return clampPx(num('disk-px') || current, 240, LIMITS.disk_px);
+}
+
+function syncCombinedResolution(inputId, selectId) {
+  const input = $(inputId);
+  const select = $(selectId);
+  const value = String(num(inputId) ?? '');
+  const isPreview = inputId === 'preview-px';
+  if (isPreview && (select.value === 'native' || Number(select.value) >= 3000
+    || select.value.startsWith('hi-'))) {
+    if (LIMITS.disk_preview) syncDiskPreviewModes(LIMITS.disk_preview);
+    return;
+  }
+  if (!isPreview && select.value === 'native') {
+    input.value = String(inputId === 'disk-px' ? diskPixels() : regionNativeSavePixels());
+    return;
+  }
+  const option = [...select.options].find(row => row.value === value
+    && (!isPreview || (value !== '3000' && !row.disabled)));
+  select.value = option?.value || '';
+}
+
+function regionNativeSavePixels() {
+  const target = activeTarget();
+  const image = target === 'proc' ? state.resultImage : state.rawImage;
+  const dims = image ? [image.width, image.height] : [Number($('out-px').value) || 1200];
+  return $('out-ref').value === 'short' ? Math.min(...dims) : Math.max(...dims);
+}
+
+function previewResolutionChanged() {
+  const width = previewPixels();
+  const automatic = $('auto-refresh').checked;
+  const next = automatic ? '即将更新月面' : '点「更新月面」应用';
+  setStatus(`预览分辨率 ${width} px，${next}`);
+  if (automatic) autoRefresh();
+}
+
+function wireCombinedResolution(inputId, selectId) {
+  const input = $(inputId);
+  const select = $(selectId);
+  syncCombinedResolution(inputId, selectId);
+  select.addEventListener('change', () => {
+    const value = select.value;
+    if (!value) return;
+    if (value === 'custom') {
+      input.focus();
+      input.select?.();
+      return;
+    }
+    if (inputId === 'preview-px') {
+      if (!Number.isNaN(Number(value))) input.value = value;
+      input.value = String(previewPixels());
+      previewResolutionChanged();
+      return;
+    }
+    if (value === 'native') {
+      syncCombinedResolution(inputId, selectId);
+    } else {
+      input.value = value;
+    }
+    if (inputId === 'disk-px') updateDiskScale();
+    else updateSaveInfo();
+  });
+  input.addEventListener('change', () => {
+    select.value = '';
+    if (inputId === 'preview-px') {
+      if (num(inputId) > pyramidPreviewPixels()) {
+        input.value = String(pyramidPreviewPixels());
+        showResolutionToast('超出金字塔最高分辨率');
+      } else {
+        input.value = String(previewPixels());
+      }
+      previewResolutionChanged();
+    } else if (inputId === 'disk-px') {
+      input.value = String(diskPixels());
+      updateDiskScale();
+    } else {
+      input.value = String(clampPx(num(inputId) || regionNativeSavePixels(), 64, LIMITS.output_px));
+      updateSaveInfo();
+    }
+    syncCombinedResolution(inputId, selectId);
+  });
+}
+
 function syncResolutionPicker(inputId, selectId) {
   const input = $(inputId);
   const select = $(selectId);
   if (!input || !select) return;
-  // 原始分辨率 is a mode, not a number: the hidden field keeps its last value
-  // but must not drag the menu back to 自定义.
+  if (inputId !== 'anim-px') {
+    syncCombinedResolution(inputId, selectId);
+    return;
+  }
   if (select.value === 'native') {
     input.hidden = true;
     return;
@@ -2830,6 +3051,32 @@ function wireResolutionPicker(inputId, selectId) {
   });
   // Typing a number that happens to be on the menu puts the menu back on it.
   input.addEventListener('change', () => syncResolutionPicker(inputId, selectId));
+}
+
+function wirePreviewResolutionEdit() {
+  const field = $('preview-px');
+  let previousValue;
+  const startEditing = () => {
+    if (!field.readOnly) return;
+    previousValue = field.value;
+    field.readOnly = false;
+    field.focus();
+    field.select();
+  };
+  field.addEventListener('dblclick', startEditing);
+  field.addEventListener('blur', () => { field.readOnly = true; });
+  field.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (field.readOnly) startEditing();
+      else field.blur();
+    } else if (event.key === 'Escape' && !field.readOnly) {
+      event.preventDefault();
+      event.stopPropagation();
+      field.value = previousValue;
+      field.blur();
+    }
+  });
 }
 
 /** Aspect of the selection box (height / width); 1 when nothing is selected. */
@@ -2920,7 +3167,11 @@ function renderPixels() {
   const cap = Math.min(LIMITS.output_px, RENDER_PX_CAP);
   const distance = (state.geometry && state.geometry.distance_km) || 384400;
   const scale = kmpx * 206264.806 / distance;
-  const wantedShort = Math.round(span / Math.max(scale, minArcsecPerPixel()));
+  const ground = selectionCorrected() ? selectionGroundBox() : null;
+  const wantedShort = ground
+    ? Math.round(Math.min(ground.x1 - ground.x0, ground.y1 - ground.y0)
+      / Math.max(kmpx, LIMITS.terrain_km_per_px))
+    : Math.round(span / Math.max(scale, minArcsecPerPixel()));
   const longFactor = Math.max(aspect, 1 / aspect);
   // Preserve the box's proportions when the cap bites.  Clamping width and
   // height independently turned a 2:1 selection into a square 4096×4096 frame:
@@ -2962,6 +3213,41 @@ function syncOutputScale(source) {
   }
   state.scaleClamped = clamped;
   updateSaveInfo();
+  syncResultScale();
+}
+
+function syncResultScale(copyOptions = false) {
+  const preset = $('result-kmpx-preset');
+  const input = $('result-kmpx');
+  if (!preset || !input || !window.__MOON_WORKSPACE__) return;
+  const select = $('out-kmpx-preset');
+  const field = $('out-kmpx');
+  if (!select?.options || !preset.options || !field) return;
+  if (copyOptions || !preset.options.length) copyPresetOptions(select.id, preset.id);
+  preset.value = select.value;
+  input.value = field.value;
+  input.min = field.min;
+  input.hidden = select.value !== 'custom';
+  input.placeholder = 'km/px';
+}
+
+function wireResultScale() {
+  const preset = $('result-kmpx-preset');
+  if (!preset) return;
+  syncResultScale(true);
+  preset.addEventListener('change', () => {
+    const select = $('out-kmpx-preset');
+    select.value = preset.value;
+    select.dispatchEvent(new Event('change'));
+    syncResultScale();
+    if (preset.value === 'custom') $('result-kmpx').focus();
+  });
+  $('result-kmpx').addEventListener('change', () => {
+    const field = $('out-kmpx');
+    field.value = $('result-kmpx').value;
+    field.dispatchEvent(new Event('change'));
+    syncResultScale();
+  });
 }
 
 /** What the save controls will produce: format, and pixels after scaling. */
@@ -2994,6 +3280,7 @@ function groundScaleText(km) {
 }
 
 function updateSaveInfo() {
+  if (nativeSaveWanted('out-preset')) $('out-px').value = String(regionNativeSavePixels());
   const { width, height } = outputPixels();
   const span = selectionSpanArcsec();
   const el = $('save-info');
@@ -3122,6 +3409,7 @@ function scheduleOutputRender() {
 /** The bar is an estimate: the render is one request, so the page cannot see
  *  inside it.  It is driven by the measured speed of earlier renders. */
 let renderTimer = null;
+let renderProgressRun = null;
 
 /** Whether the countdown is printed beside the elapsed time.
  *
@@ -3163,14 +3451,15 @@ function setProgressNote(text) {
 }
 
 function startRenderProgress(pixels, samples, label) {
+  const handle = { started: performance.now(), label };
+  renderProgressRun = handle;
   const cost = Math.max(1, pixels * samples * samples);
   const seconds = Math.max(0.5, cost * (state.secondsPerCost || DEFAULT_SECONDS_PER_COST));
-  const started = performance.now();
   $('render-progress').classList.add('on');
   showProgress(true);
   clearInterval(renderTimer);
   const tick = () => {
-    const elapsed = (performance.now() - started) / 1000;
+    const elapsed = (performance.now() - handle.started) / 1000;
     setProgressBar(Math.min(0.95, elapsed / seconds));
     // Two numbers and no words: what is running is on the button, and the
     // pass it is on ("选框预览", "保存渲染") is not something a reader waiting
@@ -3182,29 +3471,34 @@ function startRenderProgress(pixels, samples, label) {
   };
   tick();
   renderTimer = setInterval(tick, 120);
-  return { started, label };
+  return handle;
+}
+
+function clearRenderProgress(handle) {
+  if (renderProgressRun !== handle) return;
+  renderProgressRun = null;
+  clearInterval(renderTimer);
+  $('render-progress').classList.remove('on');
+  setProgressBar(0);
+  showProgress(false);
 }
 
 function finishRenderProgress(handle, pixels, samples, note) {
+  if (renderProgressRun !== handle) return;
   clearInterval(renderTimer);
   const elapsed = (performance.now() - handle.started) / 1000;
   state.secondsPerCost = elapsed / Math.max(1, pixels * samples * samples);
   $('render-progress').classList.add('on');
   setProgressBar(1);
   setProgressNote(`已用 ${elapsed.toFixed(1)} s`);
-  setTimeout(() => {
-    $('render-progress').classList.remove('on');
-    setProgressBar(0);
-    // And the whole readout goes away again: an idle progress bar is a line of
-    // the header spent saying nothing.
-    showProgress(false);
-  }, 1200);
+  setTimeout(() => clearRenderProgress(handle), 1200);
 }
 
 /* The selection is red: it is the one thing on the picture the user put there,
    and red is the only hue the Moon itself never shows.  A dark pass underneath
    keeps it visible over the bright highlands as well as the dark maria. */
 const SELECTION_COLOR = '#ff5a52';
+const WORKSPACE_SELECTION_COLOR = '#a6c3ff';
 const SELECTION_SHADOW = 'rgba(10, 12, 16, .65)';
 
 /** The selection's boundary, as MOON_ME directions.
@@ -3482,17 +3776,6 @@ function globeSelectionScreen() {
   };
 }
 
-function globeSelectionHandle(shape) {
-  if (!shape || !shape.centre || !shape.top) return null;
-  const dx = shape.top.x - shape.centre.x;
-  const dy = shape.top.y - shape.centre.y;
-  const length = Math.max(1e-6, Math.hypot(dx, dy));
-  return {
-    x: shape.top.x + dx / length * HANDLE_GAP,
-    y: shape.top.y + dy / length * HANDLE_GAP,
-  };
-}
-
 function pointInPolygon(p, points) {
   let inside = false;
   for (let i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
@@ -3517,15 +3800,21 @@ function distanceToSegment(p, a, b) {
 }
 
 /** 3D only: handle / corner / edge / inside, in the preview's own pixels. */
-function globeSelectionHit(p, shape) {
+function globeSelectionHit(p, shape, touch = false, control = false) {
   if (!p || !shape) return null;
-  const grab = 11;
-  const handle = globeSelectionHandle(shape);
-  if (handle && Math.hypot(p.x - handle.x, p.y - handle.y) <= grab + 3) {
-    return 'rotate';
+  const grab = touch ? 16 * DISK.width / Math.max(1, views.disk.fitW * views.disk.zoom) : 11;
+  if (touch && shape.centre && Math.hypot(p.x - shape.centre.x, p.y - shape.centre.y) <= grab * .4) {
+    return 'move';
   }
   for (const corner of shape.corners) {
-    if (Math.hypot(p.x - corner.x, p.y - corner.y) <= grab) return 'corner';
+    if (state.selectionRotationVisible && !control && shape.centre) {
+      const anchor = rotationCornerAnchor(corner, shape.centre,
+        DISK.width / Math.max(1, views.disk.fitW * views.disk.zoom));
+      if (Math.hypot(p.x - anchor.x, p.y - anchor.y) <= grab) return 'rotate';
+    }
+    if (Math.hypot(p.x - corner.x, p.y - corner.y) <= grab) {
+      return state.selectionRotationVisible && !control ? 'rotate' : 'corner';
+    }
   }
   // The inside test is the polygon, but the projected centre is the one point
   // that must never be ambiguous: a footprint that crosses the limb can have
@@ -3575,10 +3864,14 @@ function groundAngleDeg(a, b) {
 }
 
 /** Start a 3D edit from the drawn box; falls back to a fresh box. */
-function beginGlobeSelectionDrag(p, allowNew) {
+function beginGlobeSelectionDrag(p, allowNew, touch = false, forceNew = false, control = false) {
   if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
-  const shape = globeSelectionScreen();
-  const hit = shape ? globeSelectionHit(p, shape) : null;
+  const shape = forceNew ? null : globeSelectionScreen();
+  const hit = shape ? globeSelectionHit(p, shape, touch, control) : null;
+  if (!hit && state.selectionRotationVisible) {
+    state.selectionRotationVisible = false;
+    drawSelection();
+  }
   const geo = globeScreenToLonLat(p.x, p.y);
   if (hit === 'rotate' && shape && shape.centre) {
     state.dragging = {
@@ -3625,6 +3918,7 @@ function beginGlobeSelectionDrag(p, allowNew) {
         start: { ...state.selection },
         side, anchor,
         axis: { x: dx / length, y: dy / length },
+        axisOffset: touch ? ((p.x - mid.x) * dx + (p.y - mid.y) * dy) / length : 0,
         half: Math.max(6, length),
         halfW, halfH, radiusKm,
       };
@@ -3636,7 +3930,7 @@ function beginGlobeSelectionDrag(p, allowNew) {
       { lon: state.selection.lon, lat: state.selection.lat }, geo);
     state.dragging = {
       mode: 'resize3d', start: { ...state.selection },
-      ground: geo, startAngle: Math.max(1e-4, startAngle),
+      ground: geo, startAngle: Math.max(1e-4, startAngle), corner: hit === 'corner',
     };
     return true;
   }
@@ -3647,12 +3941,14 @@ function beginGlobeSelectionDrag(p, allowNew) {
   if (!allowNew || !geo) return false;
   const apparent = Number(state.geometry && state.geometry.angular_diameter_deg);
   const half = apparent > 0 ? apparent / 2 : 0.25;
-  state.dragging = { mode: 'new3d', anchor: p, ground: geo };
-  state.selection = {
-    lon: geo.lon, lat: geo.lat,
-    radiusFraction: Math.max(0.004, Math.min(0.2, 0.02 / Math.max(half, 1e-6))),
-    rotationDeg: 0,
-    aspect: lockActive() ? cameraAspect() : 1,
+  state.dragging = {
+    mode: 'new3d', anchor: p, ground: geo,
+    initialSelection: {
+      lon: geo.lon, lat: geo.lat,
+      radiusFraction: Math.max(0.004, Math.min(0.2, 0.02 / Math.max(half, 1e-6))),
+      rotationDeg: 0,
+      aspect: lockActive() ? cameraAspect() : 1,
+    },
   };
   return true;
 }
@@ -3662,7 +3958,7 @@ function resizeGlobeSelectionByEdge(drag, p) {
   const start = drag.start;
   const along = (p.x - drag.anchor.x) * drag.axis.x
     + (p.y - drag.anchor.y) * drag.axis.y;
-  const half = Math.max(6, along / 2);
+  const half = Math.max(6, (along - (drag.axisOffset ?? 0)) / 2);
   const ratio = half / Math.max(drag.half, 1e-6);
   const minimum = Math.max(1, drag.radiusKm * 0.004);
   const maximum = drag.radiusKm * 1.4;
@@ -3690,7 +3986,7 @@ function resizeGlobeSelectionByEdge(drag, p) {
 function moveGlobeSelection(event, drag) {
   const p = diskPixelPoint(event);
   const geo = globeScreenToLonLat(p.x, p.y);
-  if (!geo && drag.mode !== 'resize3d-edge') return;
+  if (!geo && !['resize3d-edge', 'rotate3d'].includes(drag.mode)) return;
   const start = drag.start;
   if (drag.mode === 'move3d') {
     const dLon = ((geo.lon - drag.ground.lon + 540) % 360) - 180;
@@ -3736,6 +4032,7 @@ function moveGlobeSelection(event, drag) {
 /** The selection box carried onto the 3D globe. */
 function drawGlobeSelection(ctx, width, height, dpr) {
   const px = dpr;
+  const color = views.disk.transformTarget ? WORKSPACE_SELECTION_COLOR : SELECTION_COLOR;
   const shape = globeSelectionGeometry();
   if (!shape) return;
   const angular = Number(state.geometry && state.geometry.angular_diameter_deg);
@@ -3751,7 +4048,7 @@ function drawGlobeSelection(ctx, width, height, dpr) {
     .map((edge) => edge.map(overlayOf).filter(Boolean));
   for (const pass of [
     { color: SELECTION_SHADOW, width: 3.2 * px },
-    { color: SELECTION_COLOR, width: 1.5 * px },
+    { color, width: 1.5 * px },
   ]) {
     ctx.lineWidth = pass.width;
     ctx.strokeStyle = pass.color;
@@ -3767,43 +4064,96 @@ function drawGlobeSelection(ctx, width, height, dpr) {
     }
     ctx.setLineDash([]);
   }
-  ctx.fillStyle = SELECTION_COLOR;
-  const tick = 4 * px;
-  for (const corner of shape.corners) {
-    const point = overlayOf(corner);
-    if (!point) continue;
-    ctx.fillRect(point.x - tick / 2, point.y - tick / 2, tick, tick);
-  }
+  if (diskPanMode()) return;
+  const corners = shape.corners.map(overlayOf);
   const centre = overlayOf(shape.centre);
-  const top = overlayOf(shape.top);
-  if (centre && top) {
-    const dx = top.x - centre.x;
-    const dy = top.y - centre.y;
-    const length = Math.max(1e-6, Math.hypot(dx, dy));
-    const gap = HANDLE_GAP * px;
-    const radius = HANDLE_RADIUS * px;
-    const hx = top.x + dx / length * gap;
-    const hy = top.y + dy / length * gap;
-    ctx.font = `${Math.round(radius * 1.9)}px "PingFang SC", system-ui, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.lineWidth = 3 * px;
-    ctx.strokeStyle = SELECTION_SHADOW;
-    ctx.strokeText('↻', hx, hy + radius * 0.06);
-    ctx.fillStyle = SELECTION_COLOR;
-    ctx.fillText('↻', hx, hy + radius * 0.06);
+  if (state.selectionRotationVisible) {
+    drawRotationCorners(ctx, corners, centre, px, color);
+    return;
+  }
+  for (const point of corners) {
+    if (!point) continue;
+    ctx.fillStyle = SELECTION_SHADOW;
+    ctx.fillRect(point.x - 4 * px, point.y - 4 * px, 8 * px, 8 * px);
+    ctx.fillStyle = color;
+    ctx.fillRect(point.x - 3 * px, point.y - 3 * px, 6 * px, 6 * px);
   }
 }
+
+const SELECTION_CORNERS = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+const SELECTION_EDGES = ['edge-t', 'edge-r', 'edge-b', 'edge-l'];
+
+function selectionOverlayMap() {
+  const start = imageToOverlay(0, 0);
+  const end = imageToOverlay(DISK.width, DISK.height);
+  const xScale = (end.x - start.x) / DISK.width;
+  const yScale = (end.y - start.y) / DISK.height;
+  return point => point && {x: start.x + point.x * xScale, y: start.y + point.y * yScale};
+}
+
+function flatSelectionCorners(box, boundary) {
+  return SELECTION_CORNERS.map(([u, v], index) => {
+    const nominal = boxToScreen(box, u * box.halfW, v * box.halfH);
+    return { u, v, nominal, point: boundary ? boundary.corners[index] : nominal };
+  });
+}
+
+function rotationCornerAnchor(corner, centre, scale) {
+  const angle = Math.atan2(corner.y - centre.y, corner.x - centre.x);
+  return { x: corner.x + Math.cos(angle) * 9 * scale,
+           y: corner.y + Math.sin(angle) * 9 * scale, angle };
+}
+
+function drawRotationCorners(ctx, corners, centre, dpr, color) {
+  if (!centre) return;
+  const radius = 8 * dpr;
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  for (const corner of corners) {
+    if (!corner) continue;
+    const at = rotationCornerAnchor(corner, centre, dpr);
+    const { angle } = at;
+    const cx = at.x - Math.cos(angle) * radius;
+    const cy = at.y - Math.sin(angle) * radius;
+    const begin = angle - 0.85;
+    const end = angle + 0.85;
+    ctx.moveTo(cx + radius * Math.cos(begin), cy + radius * Math.sin(begin));
+    ctx.arc(cx, cy, radius, begin, end);
+    for (const [at, sign] of [[begin, 1], [end, -1]]) {
+      const x = cx + radius * Math.cos(at), y = cy + radius * Math.sin(at);
+      const dx = -Math.sin(at) * sign, dy = Math.cos(at) * sign;
+      ctx.moveTo(x + (dx - dy) * 3 * dpr, y + (dy + dx) * 3 * dpr);
+      ctx.lineTo(x, y);
+      ctx.lineTo(x + (dx + dy) * 3 * dpr, y + (dy - dx) * 3 * dpr);
+    }
+  }
+  ctx.lineWidth = 4 * dpr;
+  ctx.strokeStyle = SELECTION_SHADOW;
+  ctx.stroke();
+  ctx.lineWidth = 1.7 * dpr;
+  ctx.strokeStyle = color;
+  ctx.stroke();
+  ctx.restore();
+}
+
 
 function drawSelection() {
   const { width, height } = syncOverlay();
   const ctx = OVERLAY.getContext('2d');
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, width, height);
+  const dpr = window.devicePixelRatio || 1;
+  const mark = state.temporaryMark;
+  if (mark) {
+    const at = state.view3d ? globePixelFromLonLat(mark.lon, mark.lat)
+      : manualFramePoint('disk', mark);
+    if (at) paintTemporaryMark(ctx, imageToOverlay(at.x, at.y), dpr);
+  }
   // 隐藏选框: the overlay is cleared above, so returning here leaves the picture
   // exactly as it is -- no outline, handles or rotation glyph.
   if (state.selectionHidden || !state.selection) return;
-  const dpr = window.devicePixelRatio || 1;
   if (state.view3d) {
     // The globe draws from the selection's own directions; it has no use for a
     // flat-disc box, and a far-side selection must not be dropped for lacking
@@ -3816,14 +4166,15 @@ function drawSelection() {
   // Everything below is in *screen* pixels: the rectangle must not grow when
   // the picture is magnified.
   const px = dpr;
-  const centre = imageToOverlay(box.centre.x, box.centre.y);
+  const color = views.disk.transformTarget ? WORKSPACE_SELECTION_COLOR : SELECTION_COLOR;
+  const toOverlay = selectionOverlayMap();
+  const centre = toOverlay(box.centre);
   const halfW = Math.abs(imageToOverlay(box.halfW, 0).x - imageToOverlay(0, 0).x);
   const halfH = Math.abs(imageToOverlay(0, box.halfH).y - imageToOverlay(0, 0).y);
   const corrected = selectionCorrected();
   const ellipse = selectionEllipse();
-  const boundary = ellipse
-    ? ellipseBoundarySegments()
-    : (corrected ? correctedBoundarySegments() : null);
+  const correctedBox = corrected && !ellipse ? correctedBoundarySegments() : null;
+  const boundary = ellipse ? ellipseBoundarySegments() : correctedBox;
 
   if (boundary) {
     // The corrected selection is the irregular preimage of the ground
@@ -3832,20 +4183,20 @@ function drawSelection() {
     // visible arcs; draw each arc and never connect across the hidden part.
     for (const pass of [
       { color: SELECTION_SHADOW, width: 3.2 * px },
-      { color: SELECTION_COLOR, width: 1.5 * px },
+      { color, width: 1.5 * px },
     ]) {
       ctx.lineWidth = pass.width;
       ctx.strokeStyle = pass.color;
       ctx.setLineDash([7 * px, 5 * px]);
       ctx.beginPath();
       for (const segment of boundary.segments) {
-        const first = imageToOverlay(segment[0].x, segment[0].y);
+        const first = toOverlay(segment[0]);
         ctx.moveTo(first.x, first.y);
         for (let index = 1; index < segment.length; index += 1) {
-          const point = imageToOverlay(segment[index].x, segment[index].y);
+          const point = toOverlay(segment[index]);
           ctx.lineTo(point.x, point.y);
         }
-        if (boundary.closed) ctx.closePath();
+        if (boundary.closed && ellipse) ctx.closePath();
       }
       ctx.stroke();
       ctx.setLineDash([]);
@@ -3853,14 +4204,14 @@ function drawSelection() {
   } else if ((!corrected || ellipse) && (!ellipse || boundary)) {
     ctx.save();
     ctx.translate(centre.x, centre.y);
-    ctx.rotate(-box.rotation);
+    ctx.rotate((state.diskMirror === 'none' ? -1 : 1) * box.rotation);
     for (const pass of [
       { color: SELECTION_SHADOW, width: 3.2 * px },
-      { color: SELECTION_COLOR, width: 1.5 * px },
+      { color, width: 1.5 * px },
     ]) {
       ctx.lineWidth = pass.width;
       ctx.strokeStyle = pass.color;
-      ctx.setLineDash([7 * px, 5 * px]);
+      ctx.setLineDash(views.disk.transformTarget && !ellipse ? [] : [7 * px, 5 * px]);
       ctx.beginPath();
       if (ellipse) {
         ctx.ellipse(0, 0, halfW, halfH, 0, 0, Math.PI * 2);
@@ -3872,44 +4223,37 @@ function drawSelection() {
     }
     ctx.restore();
   }
-  // Resize ticks stay on the bounding box, which is also the hit target.
-  ctx.save();
-  ctx.translate(centre.x, centre.y);
-  ctx.rotate(-box.rotation);
-  const tick = 4 * px;
-  ctx.fillStyle = SELECTION_COLOR;
-  for (const [dx, dy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
-    ctx.fillRect(dx * halfW - tick / 2, dy * halfH - tick / 2, tick, tick);
+  if (diskPanMode()) return;
+  const corners = flatSelectionCorners(box, correctedBox);
+  if (state.selectionRotationVisible) {
+    drawRotationCorners(ctx, corners.map(corner => toOverlay(corner.point)), centre, px, color);
+    return;
   }
-  ctx.restore();
-
-  // The handle rides on the box's own "up" axis.  A ring around a ring said
-  // little and cost a lot of ink; this is a thin stem with a rotation glyph,
-  // which reads as "turn me" without drawing a second circle over the picture.
-  const gap = HANDLE_GAP * px;
-  const radius = HANDLE_RADIUS * px;
-  const topLocal = boxToScreen(box, 0, -box.halfH);
-  const top = imageToOverlay(topLocal.x, topLocal.y);
-  const dxu = top.x - centre.x, dyu = top.y - centre.y;
-  const len = Math.max(1e-6, Math.hypot(dxu, dyu));
-  const hx = top.x + (dxu / len) * gap;
-  const hy = top.y + (dyu / len) * gap;
-
-  ctx.save();
-  // Just the glyph: the filled disc that used to sit under it read as a black
-  // blob over the picture.  The glyph is U+21BB -- an arrow that comes back on
-  // itself is what "rotate" looks like, and it is a character rather than a
-  // drawing, so it is the same shape in every browser.  A dark outline keeps it
-  // legible over a bright highland without painting anything behind it.
-  ctx.font = `${Math.round(radius * 1.9)}px "PingFang SC", system-ui, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.lineWidth = 3 * px;
+  ctx.beginPath();
+  for (let index = 0; index < corners.length; index += 1) {
+    const at = toOverlay(corners[index].point);
+    if (!at) continue;
+    const before = (index + 3) % 4;
+    const after = (index + 1) % 4;
+    const ends = correctedBox
+      ? [correctedBox.edges[before].at(-1)?.at(-2), correctedBox.edges[index][0]?.[1]]
+      : [corners[before].point, corners[after].point];
+    for (const end of ends.map(toOverlay)) {
+      if (!end) continue;
+      const dx = end.x - at.x, dy = end.y - at.y;
+      const distance = Math.hypot(dx, dy);
+      if (distance < 1e-6) continue;
+      const length = Math.min(12 * px, halfW, halfH);
+      ctx.moveTo(at.x, at.y);
+      ctx.lineTo(at.x + dx / distance * length, at.y + dy / distance * length);
+    }
+  }
+  ctx.lineWidth = 5 * px;
   ctx.strokeStyle = SELECTION_SHADOW;
-  ctx.strokeText('↻', hx, hy + radius * 0.06);
-  ctx.fillStyle = SELECTION_COLOR;
-  ctx.fillText('↻', hx, hy + radius * 0.06);
-  ctx.restore();
+  ctx.stroke();
+  ctx.lineWidth = 2.5 * px;
+  ctx.strokeStyle = color;
+  ctx.stroke();
 }
 
 /* ── landform labels ───────────────────────────────────────────────────────
@@ -3932,14 +4276,14 @@ function drawSelection() {
    features" to "as many as fit", and both the label budget and the smallest
    radius worth a marker move together.  The numbers are the server's two
    knobs, so the control stays fine-grained without any new API. */
-/* 0…0.5 is the old ruler (12→30 names, 4.5→1.5 px floor).  Past the midpoint
+/* 0…0.5 spans 0→30 names and a 4.5→1.5 px floor. Past the midpoint
    the second half is for "show me everything": up to 300 names and a floor
    below a pixel, which is where labels begin to overlap and 停用避让 becomes
    the useful switch.  The curve is deliberately not linear -- the first 100
    names are what most readers want, and they should not all fit in the last
    ten pixels of the slider. */
 const DENSITY_RANGE = {
-  labels: [12, 30, 300],
+  labels: [0, 30, 300],
   //: The floor is expressed at the 1000 px reference frame and scaled with the
   //: actual frame, so changing the preview resolution does not change which
   //: features are eligible.  The MAX notch goes well below a pixel: that is
@@ -4349,6 +4693,12 @@ function syncLabelLayer(viewName) {
  */
 function markerShape(item, fontPx, rimDrawn = true, scale = 1) {
   const floor = (px) => px / Math.max(1e-6, scale);
+  if (item.class === 'mons' || item.class === 'dorsum') {
+    if (rimDrawn && (item.outline_path?.length >= 2 || item.outline?.length >= 2)) {
+      return { kind: 'none' };
+    }
+    return { kind: 'triangle', radius: Math.max(floor(3), fontPx * 0.18) };
+  }
   if (item.region && item.labelled && !item.leader) return { kind: 'none' };
   if (rimDrawn && item.outline && item.outline.length && !item.highlight) {
     return { kind: 'none' };
@@ -4665,7 +5015,9 @@ function paintLabels(ctx, plan, style) {
   // A feature on the night side is not really observable -- it is drawn because
   // it was asked for, and half-faded so it cannot be mistaken for a lit one.
   const alphaFor = (item) => (item.illuminated === false ? 0.5 : 1);
+  const outlined = new Set();
   const strokeRing = (item) => {
+    outlined.add(item);
     ctx.beginPath();
     item.outline.forEach(([x, y], index) => {
       if (index) ctx.lineTo(x, y);
@@ -4730,51 +5082,48 @@ function paintLabels(ctx, plan, style) {
     // mare's ring.  Crater circles came from the rim pass above.  Same two-
     // pass treatment as the circles: a dark underlay, then the class colour,
     // so a pale line still reads over bright highland.
-    const strokeOutlinePath = (item) => {
-      ctx.beginPath();
-      item.outline_path.forEach(([x, y], index) => {
-        if (index) ctx.lineTo(x, y);
-        else ctx.moveTo(x, y);
-      });
-      if (item.outline_closed) ctx.closePath();
-      ctx.stroke();
-    };
+    const outlines = [];
     for (const item of plan.items) {
       if (roundMare && item.class === 'mare') continue;
-      // 显示线状地貌轮廓: open paths are the rilles and ridges; closed rings
-      // are area outlines and stay under the 轮廓 switch alone.
       if (ink.linearOutlines === false && !item.outline_closed) continue;
       if (ink.mountainOutlines === false
           && (item.class === 'mons' || item.class === 'dorsum')) continue;
-      if (!item.outline_path || item.outline_path.length < 2) continue;
       if (isSatelliteMember(item)) continue;
+      const paths = item.outline_paths
+        ?? (item.outline_path?.length >= 2 ? [item.outline_path] : []);
+      if (paths.length) outlines.push({ item, paths });
+    }
+    const strokeOutlinePath = (paths, closed) => {
+      ctx.beginPath();
+      for (const path of paths) {
+        path.forEach(([x, y], index) => {
+          if (index) ctx.lineTo(x, y);
+          else ctx.moveTo(x, y);
+        });
+        if (closed) ctx.closePath();
+      }
+      ctx.stroke();
+    };
+    for (const { item, paths } of outlines) {
+      outlined.add(item);
       ctx.globalAlpha = alphaFor(item);
       ctx.strokeStyle = 'rgba(12, 14, 20, .55)';
       ctx.lineWidth = Math.max(0.4, rim.width + 1.1);
-      strokeOutlinePath(item);
+      strokeOutlinePath(paths, item.outline_closed);
     }
-    for (const item of plan.items) {
-      if (roundMare && item.class === 'mare') continue;
-      // 显示线状地貌轮廓: open paths are the rilles and ridges; closed rings
-      // are area outlines and stay under the 轮廓 switch alone.
-      if (ink.linearOutlines === false && !item.outline_closed) continue;
-      if (ink.mountainOutlines === false
-          && (item.class === 'mons' || item.class === 'dorsum')) continue;
-      if (!item.outline_path || item.outline_path.length < 2) continue;
-      if (isSatelliteMember(item)) continue;
+    for (const { item, paths } of outlines) {
       ctx.globalAlpha = alphaFor(item);
       ctx.lineWidth = item.highlight
         ? Math.max(0.8, rim.width * 1.9 + 0.8)
         : Math.max(0.4, rim.width);
       ctx.strokeStyle = item.highlight ? highlightColor
         : ink.uniform ? rim.color : itemColor(item, ink);
-      strokeOutlinePath(item);
+      strokeOutlinePath(paths, item.outline_closed);
     }
     ctx.setLineDash([]);
   }
   for (const item of plan.items) {
-    const shape = markerShape(item, fontPx,
-      ink.outlines !== false && rim.style !== 'none', scale);
+    const shape = markerShape(item, fontPx, outlined.has(item), scale);
     if (shape.kind === 'none') continue;
     ctx.globalAlpha = alphaFor(item);
     const colour = item.highlight ? highlightColor
@@ -4795,7 +5144,14 @@ function paintLabels(ctx, plan, style) {
       continue;
     }
     ctx.beginPath();
-    ctx.arc(item.x, item.y, shape.radius, 0, Math.PI * 2);
+    if (shape.kind === 'triangle') {
+      ctx.moveTo(item.x, item.y - shape.radius);
+      ctx.lineTo(item.x + shape.radius, item.y + shape.radius * 0.7);
+      ctx.lineTo(item.x - shape.radius, item.y + shape.radius * 0.7);
+      ctx.closePath();
+    } else {
+      ctx.arc(item.x, item.y, shape.radius, 0, Math.PI * 2);
+    }
     ctx.fillStyle = colour;
     ctx.fill();
     if (markerStrokeWidth > 0) {
@@ -4892,6 +5248,28 @@ function paintLabels(ctx, plan, style) {
 const MANUAL_COLOUR = '#ff2f2f';
 const MANUAL_LIMIT = 10;
 
+function paintTemporaryMark(ctx, point, dpr) {
+  ctx.save();
+  ctx.strokeStyle = MANUAL_COLOUR;
+  ctx.fillStyle = MANUAL_COLOUR;
+  ctx.lineWidth = 1.6 * dpr;
+  ctx.beginPath();
+  ctx.arc(point.x, point.y, 9 * dpr, 0, 2 * Math.PI);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(point.x, point.y, 2 * dpr, 0, 2 * Math.PI);
+  ctx.fill();
+  ctx.restore();
+}
+
+function setTemporaryMark(mark) {
+  state.temporaryMark = mark;
+  $('temporary-clear').disabled = !mark;
+  drawSelection();
+  drawViewLabels('raw');
+  drawViewLabels('proc');
+}
+
 function manualFramePoint(viewName, mark, frame) {
   if (viewName === 'disk') {
     if (!state.geometry) return null;
@@ -4982,9 +5360,9 @@ function paintManualMarks(ctx, viewName, style) {
     const markerStroke = style && style.markerStrokeWidth !== undefined
       ? Number(style.markerStrokeWidth)
       : Math.max(0.6, item.fontPx * 0.03);
-    if (markerStroke >= 0.6) {
-      ctx.lineWidth = markerStroke;
-      ctx.strokeStyle = 'rgba(12, 14, 20, .8)';
+    if (markerStroke > 0) {
+      ctx.lineWidth = markerStroke * 0.65;
+      ctx.strokeStyle = 'rgba(12, 14, 20, .55)';
       ctx.stroke();
     }
     const midY = item.label_y + item.label_h / 2;
@@ -4993,8 +5371,8 @@ function paintManualMarks(ctx, viewName, style) {
       `"Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.lineWidth = Math.max(1.5, item.fontPx * 0.28);
-    ctx.strokeStyle = 'rgba(12, 14, 20, .92)';
+    ctx.lineWidth = Math.max(0.7, item.fontPx * 0.12);
+    ctx.strokeStyle = 'rgba(12, 14, 20, .72)';
     ctx.strokeText(item.label, textX, midY);
     ctx.fillStyle = MANUAL_COLOUR;
     ctx.fillText(item.label, textX, midY);
@@ -5065,11 +5443,13 @@ function manualBadgeFor(viewName) {
   if (!map) return null;
   const frame = frameSize(viewName);
   const dpr = window.devicePixelRatio || 1;
-  const gap = (HANDLE_BADGE_PX + 5) * dpr;
+  const workspace = viewName === 'disk' && window.__MOON_WORKSPACE__;
+  const radiusPx = workspace ? 7 : HANDLE_BADGE_PX;
+  const gap = (radiusPx + 5) * dpr;
   const corner = frameToDevice(viewName, map, frame,
     item.label_x + item.label_w, item.label_y);
   return { x: corner.x + gap, y: corner.y - gap,
-           radius: HANDLE_BADGE_PX * dpr, kind: 'manual',
+           radius: radiusPx * dpr, workspace, kind: 'manual',
            view: viewName, id: chosen.id };
 }
 
@@ -5195,6 +5575,7 @@ function clearManualMarks() {
   drawAllLabels();
   repaintCoordReadouts();
   if (state.experimentOpen) syncExperimentMarkOptions();
+  syncCalculatorMarkOptions();
   setStatus(`已清空 ${count} 个手动标记`);
 }
 
@@ -5253,8 +5634,7 @@ function marksWanted() {
 
 /** The disk's geometry in any frame size: an export is the preview's geometry
  *  measured in its own pixels.  Null before the first render. */
-function diskGeomFor(width, height) {
-  const g = state.geometry;
+function diskGeomFor(width, height, g = state.geometry) {
   if (!g) return null;
   const w = Math.max(1, width), h = Math.max(1, height);
   return {
@@ -5463,16 +5843,16 @@ function latText(deg) {
  * *fontPx* is in the frame pixels the context is currently scaled to, so the
  * same call serves the preview and a 6000 px export.
  */
-function drawDiskMarks(ctx, fontPx, geom) {
+function drawDiskMarks(ctx, fontPx, geom, view = state.geometry) {
   const g = geom || diskGeom();
-  if (!g || !state.geometry) return;
+  if (!g || !view) return;
+  const sun = view.render_sun || {lon: view.sub_solar_lon_deg, lat: view.sub_solar_lat_deg};
   const on = (name) => {
     const box = $('mark-' + name);
     return !!(box && box.checked);
   };
   if (!DISK_MARKS.some((name) => on(name))) return;
   const font = Math.max(8, Number(fontPx) || 12);
-  const view = state.geometry;
   ctx.save();
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
@@ -5480,7 +5860,7 @@ function drawDiskMarks(ctx, fontPx, geom) {
   /* The terminator: the Sun's elevation is zero along it, so the shadow band
      of every crater on the far side of it starts here. */
   if (on('terminator')) {
-    const points = circleFromPole(view.sub_solar_lon_deg, view.sub_solar_lat_deg, 90);
+    const points = circleFromPole(sun.lon, sun.lat, 90);
     markCurve(ctx, points, g, {
       color: DISK_MARK_STYLES.terminator.colour, width: Math.max(1, font * 0.11),
       dash: [font * 0.7, font * 0.45],
@@ -5565,7 +5945,7 @@ function drawDiskMarks(ctx, fontPx, geom) {
   /* The day point: where the Sun is overhead.  Its distance from the centre of
      the disk is the phase geometry the picture is lit by. */
   if (on('subsolar')) {
-    markPoint(ctx, view.sub_solar_lon_deg, view.sub_solar_lat_deg,
+    markPoint(ctx, sun.lon, sun.lat,
       '日下点', font * 0.92, g, DISK_MARK_STYLES.subsolar.colour);
   }
 
@@ -5595,6 +5975,7 @@ function drawRegionMarks(ctx, fontPx, width, height, mirror) {
   if (!regionMarksWanted()) return;
   const g = state.geometry;
   if (!g) return;
+  const sun = state.regionInfo?.render_sun || {lon: g.sub_solar_lon_deg, lat: g.sub_solar_lat_deg};
   const font = Math.max(8, Number(fontPx) || 12);
   const flip = (point) => {
     if (!point) return null;
@@ -5658,7 +6039,7 @@ function drawRegionMarks(ctx, fontPx, width, height, mirror) {
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   if (on('terminator')) {
-    const points = circleFromPole(g.sub_solar_lon_deg, g.sub_solar_lat_deg, 90);
+    const points = circleFromPole(sun.lon, sun.lat, 90);
     curve(points, DISK_MARK_STYLES.terminator.colour,
       [font * 0.7, font * 0.45], Math.max(1, font * 0.11));
   }
@@ -5680,7 +6061,7 @@ function drawRegionMarks(ctx, fontPx, width, height, mirror) {
       DISK_MARK_STYLES.libration.colour);
   }
   if (on('subsolar')) {
-    point(g.sub_solar_lon_deg, g.sub_solar_lat_deg, '日下点',
+    point(sun.lon, sun.lat, '日下点',
       DISK_MARK_STYLES.subsolar.colour);
   }
   ctx.restore();
@@ -5718,6 +6099,7 @@ function mirroredPlan(plan, mode) {
       // outline and its text on the old side of the picture.
       outline_path: item.outline_path
         ? item.outline_path.map(([ox, oy]) => flip(ox, oy)) : null,
+      outline_paths: item.outline_paths?.map((path) => path.map(([ox, oy]) => flip(ox, oy))),
       text_path: item.text_path
         ? item.text_path.map(([ox, oy]) => flip(ox, oy)) : null,
     };
@@ -6147,11 +6529,23 @@ function drawViewLabels(viewName) {
   const ctx = canvas.getContext('2d');
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  // A corrected close-up has been resampled out of the camera frame; the
-  // annotation plan still describes the old perspective pixels, so drawing it
-  // would put every name in the wrong place.
-  if (viewName !== 'disk' && state.regionInfo
-      && state.regionInfo.orthorectified) return;
+  if (viewName !== 'disk' && state.regionInfo?.orthorectified
+      && !state.regionInfo.ground_projection) return;
+  if (viewName !== 'disk' && state.temporaryMark) {
+    const point = manualFramePoint(viewName, state.temporaryMark);
+    const {width, height} = frameSize(viewName);
+    if (point && point.x >= 0 && point.x < width && point.y >= 0 && point.y < height) {
+      const at = framePointToDevice(viewName, point.x, point.y);
+      if (at) {
+        if (state.diskMirror !== 'none') {
+          const centre = imageToScreen(viewName, (width - 1) / 2, (height - 1) / 2);
+          if (state.diskMirror === 'horizontal') at.x = 2 * centre.x - at.x;
+          if (state.diskMirror === 'vertical') at.y = 2 * centre.y - at.y;
+        }
+        paintTemporaryMark(ctx, at, window.devicePixelRatio || 1);
+      }
+    }
+  }
   const plan = regionLabelsWanted(viewName) ? planFor(viewName) : null;
   // The geometric overlays are their own layer: each mark is a switch, and a
   // reader who only wants the terminator or the limb must not have to turn on
@@ -6356,6 +6750,8 @@ function applyLabelEdits(plan, viewName) {
       outline_path: item.outline_path
         ? item.outline_path.map(([x, y]) => [x + edit.dx, y + edit.dy])
         : item.outline_path,
+      outline_paths: item.outline_paths?.map(
+        (path) => path.map(([x, y]) => [x + edit.dx, y + edit.dy])),
     });
   }
   return { ...plan, items };
@@ -6863,6 +7259,53 @@ async function measureFetch() {
   }
 }
 
+function fitMeasureChart() {
+  const box = $('measure-chart');
+  const panel = $('body-disk');
+  const frame = panel.getBoundingClientRect();
+  if (box.hidden || !frame.width || !frame.height || !box.style) return;
+  const bounds = box.getBoundingClientRect();
+  const width = clamp(bounds.width, Math.min(160, frame.width - 8), frame.width - 8);
+  const height = clamp(bounds.height, Math.min(82, frame.height - 8), frame.height - 8);
+  box.style.width = width + 'px';
+  box.style.height = height + 'px';
+  box.style.left = clamp(bounds.left - frame.left, 4, frame.width - width - 4) + 'px';
+  box.style.top = clamp(bounds.top - frame.top, 4, frame.height - height - 4) + 'px';
+}
+
+function wireMeasureChart() {
+  const box = $('measure-chart');
+  if (!box?.querySelector) return;
+  box.addEventListener('pointerdown', event => event.stopPropagation());
+  box.addEventListener('wheel', event => event.stopPropagation());
+  for (const grip of box.querySelectorAll('.measure-chart-bar, .measure-chart-resize')) {
+    const move = grip.classList.contains('measure-chart-bar');
+    let drag = null;
+    grip.addEventListener('pointerdown', event => {
+      if (event.button !== 0) return;
+      drag = {
+        pointer: event.pointerId, x: event.clientX, y: event.clientY,
+        left: box.offsetLeft, top: box.offsetTop, width: box.offsetWidth, height: box.offsetHeight,
+      };
+      grip.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    });
+    grip.addEventListener('pointermove', event => {
+      if (drag?.pointer !== event.pointerId) return;
+      const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+      if (move) {
+        box.style.left = (drag.left + dx) + 'px';
+        box.style.top = (drag.top + dy) + 'px';
+      } else {
+        box.style.width = Math.max(1, drag.width + dx) + 'px';
+        box.style.height = Math.max(1, drag.height + dy) + 'px';
+      }
+      drawMeasureChart();
+    });
+    grip.addEventListener('lostpointercapture', () => { drag = null; });
+  }
+}
+
 /** The chart's drawing-buffer size, in device pixels. */
 function measureChartSize(canvas) {
   const dpr = window.devicePixelRatio || 1;
@@ -6904,6 +7347,7 @@ function drawMeasureChart() {
   if (box) box.hidden = !usable;
   if (!canvas) return;
   if (!usable) return;
+  fitMeasureChart();
   const { dpr, width, height } = measureChartSize(canvas);
   const ctx = canvas.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -7211,12 +7655,14 @@ function labelBadge(viewName, item) {
   if (!plan || !map) return null;
   const frame = plan.frame || { width: DISK.width, height: DISK.height };
   const dpr = window.devicePixelRatio || 1;
-  const gap = (HANDLE_BADGE_PX + 5) * dpr;
+  const workspace = viewName === 'disk' && window.__MOON_WORKSPACE__;
+  const radiusPx = workspace ? 7 : HANDLE_BADGE_PX;
+  const gap = (radiusPx + 5) * dpr;
   const anchor = item.label_x === null || item.label_x === undefined
     ? { x: item.x, y: item.y }
     : { x: item.label_x + item.label_w, y: item.label_y };
   const at = frameToDevice(viewName, map, frame, anchor.x, anchor.y);
-  return { x: at.x + gap, y: at.y - gap, radius: HANDLE_BADGE_PX * dpr };
+  return { x: at.x + gap, y: at.y - gap, radius: radiusPx * dpr, workspace };
 }
 
 /** Where the selected ruler's × sits, in device pixels. */
@@ -7259,10 +7705,10 @@ function drawSelectionHandles(ctx, viewName) {
     ctx.save();
     ctx.beginPath();
     ctx.arc(badge.x, badge.y, badge.radius, 0, Math.PI * 2);
-    ctx.fillStyle = BADGE_FILL;
+    ctx.fillStyle = badge.workspace ? '#171717' : BADGE_FILL;
     ctx.fill();
     ctx.lineWidth = Math.max(1, badge.radius * 0.16);
-    ctx.strokeStyle = '#ff8a80';
+    ctx.strokeStyle = badge.workspace ? '#71819b' : '#ff8a80';
     ctx.stroke();
     const arm = badge.radius * 0.44;
     ctx.beginPath();
@@ -7270,7 +7716,7 @@ function drawSelectionHandles(ctx, viewName) {
     ctx.lineTo(badge.x + arm, badge.y + arm);
     ctx.moveTo(badge.x + arm, badge.y - arm);
     ctx.lineTo(badge.x - arm, badge.y + arm);
-    ctx.strokeStyle = '#ffd9d6';
+    ctx.strokeStyle = badge.workspace ? '#dbe5f7' : '#ffd9d6';
     ctx.lineWidth = Math.max(1.2, badge.radius * 0.24);
     ctx.lineCap = 'round';
     ctx.stroke();
@@ -7708,14 +8154,16 @@ function downloadUrl(url, name) {
   else if (document.body.removeChild) document.body.removeChild(link);
 }
 
-let meshDownloadUrl = null;
+const meshDownloadUrls = new Map();
 
 /** Download a Blob and keep a visible link, in case the automatic click is
  *  blocked by the browser's download policy. */
-function showMeshDownload(blob, name) {
-  if (meshDownloadUrl && URL.revokeObjectURL) URL.revokeObjectURL(meshDownloadUrl);
-  meshDownloadUrl = URL.createObjectURL(blob);
-  const link = $('mesh-download');
+function showMeshDownload(blob, name, linkId = 'mesh-download') {
+  const previous = meshDownloadUrls.get(linkId);
+  if (previous && URL.revokeObjectURL) URL.revokeObjectURL(previous);
+  const meshDownloadUrl = URL.createObjectURL(blob);
+  meshDownloadUrls.set(linkId, meshDownloadUrl);
+  const link = $(linkId);
   if (link) {
     link.href = meshDownloadUrl;
     link.download = name;
@@ -7746,7 +8194,7 @@ function savedImageBlob(target, callback) {
   if (!source) { callback(null, null); return; }
   const format = SAVE_FORMATS[$('save-format').value] || SAVE_FORMATS.png;
   const wanted = target === 'disk' ? source : outputPixels();
-  const wantedLabels = target === 'disk' ? $('disk-annotated').checked : $('download-annotated').checked;
+  const wantedLabels = target === 'disk' || $('download-annotated').checked;
   const annotate = wantedLabels && state.labelsOn;
   const style = labelStyleForFrame(view);
   let plan = annotate ? planFor(view) : null;
@@ -7761,11 +8209,10 @@ function savedImageBlob(target, callback) {
   // switch as on screen), the close-ups use their own 几何 switch.  The live
   // occultation track belongs to that layer, so 几何 takes it into the file.
   const wantMarks = target === 'disk'
-    ? (annotate && marksWanted()) : regionMarksWanted();
+    ? marksWanted() : regionMarksWanted();
   const wantOccultation = state.occultationTrack && !!state.planetTrack
-    && (target === 'disk' ? $('disk-annotated').checked
-      : ($('download-marks').checked
-        && !(state.regionInfo && state.regionInfo.orthorectified)));
+    && (target === 'disk' || ($('download-marks').checked
+      && !(state.regionInfo && state.regionInfo.orthorectified)));
   const marks = (wantMarks || wantOccultation) ? {
     fontPx: plan && plan.font_px ? plan.font_px : labelFrameFontPx(view),
     region: target !== 'disk',
@@ -7785,17 +8232,32 @@ function savedImageBlob(target, callback) {
   callback(canvasBlob(canvas, format), format);
 }
 
-/** Which radiance the full disk is saved as.
- *
- *  The old control was a three-way 分量 switch (完整 / 地照 / 阳光); the one the
- *  reader actually reaches for is whether the earthshine is in the file, so it
- *  is a checkbox: ticked = the whole picture, unticked = the sunlit half only,
- *  each exposed over its own range (the two are twelve magnitudes apart).
- */
-function diskComponent() {
-  const box = $('disk-earthshine');
-  return box && !box.checked ? 'sunlit' : 'image';
+function diskLightPayload() {
+  const light = lightPayload();
+  light.earthshine.on = $('disk-earthshine').checked;
+  return light;
 }
+
+/** Reuse the displayed frame's instant and sampling when only its grade changes. */
+function diskEclipsePhotoRequest() {
+  const request = state.diskRenderRequest;
+  if (!request || !(state.geometry?.eclipse?.magnitude > 0)) return null;
+  const chosen = eclipsePhotoPayload();
+  const before = request.eclipse_photo_hdr ? request.eclipse_photo_strength : 0;
+  const after = chosen.eclipse_photo_hdr ? chosen.eclipse_photo_strength : 0;
+  return before === after ? null : { ...request, ...chosen };
+}
+
+function refreshDiskLighting(options) {
+  const pending = refreshDisk(options);
+  state.diskLightingRefresh = pending;
+  void pending.finally(() => {
+    if (state.diskLightingRefresh === pending) state.diskLightingRefresh = null;
+  });
+  return pending;
+}
+
+const DISK_BASE_MAX_PX = 10000;
 
 /** The full disk at the current physical resolution, without a file cap.
  *
@@ -7805,59 +8267,84 @@ function diskComponent() {
  * the confirmation dialog is the guard, not a hidden pixel ceiling.
  */
 function diskGenerateWidth() {
-  // Read the physical resolution the reader has chosen.  It is deliberately
-  // not capped: 0.118 km/px over the lunar disk is ~31k px, and a finer patch
-  // may ask for more.  "同步全月面" naturally resolves to the preview scale.
-  const kmpx = num('out-kmpx') || LIMITS.terrain_km_per_px || 0.118;
-  const distance = (state.geometry && state.geometry.distance_km) || 384400;
-  const angular = (state.geometry && state.geometry.angular_diameter_deg) || 0.52;
-  const fraction = (state.geometry && state.geometry.disk_radius_fraction)
-    ? Math.max(0.05, Math.min(1, 2 * state.geometry.disk_radius_fraction))
-    : 0.94;
-  const diskDiameterPx = angular * 3600 * distance
-    / Math.max(1e-9, kmpx * 206264.806);
-  return Math.max(64, Math.round(diskDiameterPx / fraction));
+  if ($('out-kmpx-preset').value === 'disk') return state.diskWidth || previewPixels();
+  const scale = num('out-kmpx') || LIMITS.terrain_km_per_px || 0.118;
+  const frameKm = diskKmPerPixel(1) || 3474.8 / 0.94;
+  return Math.max(64, Math.round(frameKm / scale));
+}
+
+function syncDiskRenderButton() {
+  const running = Boolean(state.diskAbort || state.diskGenerateAbort);
+  const button = $('refresh');
+  $('refresh-label').textContent = running ? '终止' : '更新月面';
+  $('refresh-label-en').textContent = running ? 'Stop' : 'Refresh';
+  button.classList.toggle('aborting', running);
+  button.title = running ? '终止当前全月面渲染' : '重新渲染全月面';
+  busy('disk-busy', running);
+}
+
+function stopDiskRender() {
+  const controller = state.diskGenerateAbort || state.diskAbort;
+  if (!controller) return false;
+  clearTimeout(autoRefresh.timer);
+  clearTimeout(diskRetryTimer);
+  state.diskEarthshinePending = false;
+  if (!controller.signal.aborted) {
+    setStatus('正在终止全月面渲染…', 'busy');
+    controller.abort();
+  }
+  return true;
+}
+
+function checkDiskAbort(signal) {
+  if (signal?.aborted) throw new DOMException('全月面渲染已终止', 'AbortError');
 }
 
 function setFullDiskGenerateBusy(busy) {
   state.diskGenerateBusy = busy;
+  syncDiskRenderButton();
   const button = $('disk-generate-full');
   if (!button) return;
-  button.textContent = busy ? '终止' : '使用当前设置生成全月面';
-  button.title = busy ? '终止生成并清理临时文件' : '按当前全月面设置生成一张完整月面';
+  button.setAttribute('aria-busy', String(busy));
+  button.textContent = busy ? '■' : 'Hi';
+  button.setAttribute('aria-label', busy ? '终止全月面生成' : '高分辨率全月面');
+  button.title = busy ? '终止生成并清理临时文件' : '按模拟设置的物理分辨率生成、显示并保存全月面';
 }
 
-/** Generate the whole disk at its native scale and save it directly.
- *
- * This deliberately does not touch the full-disk preview: it is a file
- * export, and replacing the preview with a 30k-pixel frame would freeze the
- * page for no reason.  While it runs the same button becomes 终止.
- */
+const DISK_CANVAS_LIMIT = 4096;
+
+/** Render once for the preview and the automatic export. */
 async function generateFullDisk() {
   if (state.diskGenerateBusy) {
-    if (state.diskGenerateAbort) state.diskGenerateAbort.abort();
-    setStatus('正在终止全月面生成…', 'busy');
+    stopDiskRender();
     return;
   }
-  const width = diskGenerateWidth();
+  return runDiskSave({ width: diskGenerateWidth(), uncapped: true, useAsPreview: true });
+}
+
+async function runDiskSave(options) {
+  if (state.diskGenerateBusy) return;
+  clearTimeout(autoRefresh.timer);
+  clearTimeout(diskRetryTimer);
+  const preempt = Boolean(state.diskAbort);
+  ++diskSeq;
+  state.diskAbort?.abort();
+  state.diskAbort = null;
   const controller = new AbortController();
   state.diskGenerateAbort = controller;
   setFullDiskGenerateBusy(true);
   try {
-    await saveDisk({ width, uncapped: true, signal: controller.signal });
+    await saveDiskImage({ ...options, preempt, signal: controller.signal });
   } catch (error) {
-    if (error && error.name === 'AbortError') {
-      setStatus('已终止全月面生成');
-    }
+    if (controller.signal.aborted) setStatus('已终止全月面渲染');
   } finally {
     if (state.diskGenerateAbort === controller) {
       state.diskGenerateAbort = null;
       setFullDiskGenerateBusy(false);
-    }
-    // A cancelled native-scale render must not leave a huge cached export.
-    if (controller.signal.aborted) {
-      state.diskExport = null;
-      state.diskHdr = null;
+      if (state.diskEarthshinePending) {
+        state.diskEarthshinePending = false;
+        refreshDisk();
+      }
     }
   }
 }
@@ -7869,217 +8356,209 @@ function openDiskGenerateConfirm() {
   const width = diskGenerateWidth();
   if (copy) {
     copy.textContent = `将以 ${width} × ${width} px 生成完整月面。`
-      + '这会按当前设置重新渲染，可能占用较多 CPU 与内存。';
+      + (width > DISK_BASE_MAX_PX ? '超过 10,000 px，仅保存图片。'
+        : '完成后更新预览并保存图片。');
   }
   modal.hidden = false;
+  $('disk-generate-full').setAttribute('aria-expanded', 'true');
   const confirm = $('disk-generate-confirm');
   if (confirm && confirm.focus) confirm.focus();
 }
 
 function closeDiskGenerateConfirm() {
   const modal = $('disk-generate-modal');
-  if (modal) modal.hidden = true;
+  if (!modal) return;
+  modal.hidden = true;
+  $('disk-generate-full').setAttribute('aria-expanded', 'false');
+  $('disk-generate-full').focus();
 }
 
-/** 保存图像: render the disk at *its own* resolution, then save it.
- *
- * The full disk used to leave through the close-up's save pane, which meant its
- * size was whatever the preview happened to be and its format was the close-up
- * one's.  It has its own header controls now, and the render they ask for is
- * cached: pressing save twice on the same instant and size costs one render, not
- * two.  Nothing else on the page is touched -- the preview keeps its own, much
- * smaller, size. */
-async function saveDisk(options = {}) {
-  const when = whenPayload();
-  const light = lightPayload();
+function diskAngularScale(geometry = state.geometry) {
+  const diameter = Number(geometry?.angular_diameter_deg);
+  return diameter > 0 && $('disk-angular-scale')?.getAttribute('aria-pressed') === 'true'
+    ? diameter * 60 / 34 : 1;
+}
+
+function diskTransparent() {
+  return $('disk-format').value === 'png' && !$('disk-background').checked;
+}
+
+async function saveDisk() {
+  if (state.diskLightingRefresh) await state.diskLightingRefresh;
+  const width = diskPixels();
+  const last = state.diskRenderRequest;
+  if (last && width > diskFrameWidth()) {
+    // Export at the requested scale. Fixed Hi preview presets can render a
+    // much larger intermediate frame and then downsample it.
+    const mode = width <= pyramidPreviewPixels() ? 'pyramid'
+      : width === 3000 && !LIMITS.disk_preview?.hi?.[width] ? 'upscaled' : 'hi_custom';
+    const replay = {
+      ...last, uncapped: mode === 'hi_custom',
+      preview: {...last.preview, width, mode},
+    };
+    return runDiskSave({replay, exportWidth: width});
+  }
+  return diskTransparent() && last ? runDiskSave({replay: last}) : saveDiskImage();
+}
+
+async function saveDiskImage(options = {}) {
+  const generate = Number.isFinite(options.width);
+  const replay = options.replay;
+  const rerender = generate || Boolean(replay);
+  if (!rerender && state.diskLightingRefresh) await state.diskLightingRefresh;
+  const eclipsePreview = rerender ? null : diskEclipsePhotoRequest();
+  if (eclipsePreview) {
+    await refreshDiskLighting({ replay: eclipsePreview });
+    if (diskEclipsePhotoRequest()) {
+      setStatus('请先更新月面以应用月食HDR', 'error');
+      return;
+    }
+  }
+  const base = state.downloads.disk;
+  if (!generate && (!state.diskImage || !base)) {
+    setStatus('先更新月面，再保存图像', 'error');
+    return;
+  }
+  const when = generate ? whenPayload() : replay?.when || state.diskWhen || whenPayload();
+  const light = diskLightPayload();
   const compute = computePayload();
-  const component = diskComponent();
-  const hdr = diskHdrRequest();
-  // 原始分辨率 hands over the preview itself.  HDR and the 地照 split need a
-  // fresh render (the preview carries neither gain map nor separated light),
-  // so those two fall back to the ordinary path.
-  const requestedWidth = Number(options.width);
-  const uncapped = !!options.uncapped;
-  const native = !Number.isFinite(requestedWidth)
-    && nativeSaveWanted('disk-preset')
-    && !!state.diskImage && !hdr && component === 'image';
-  const width = Number.isFinite(requestedWidth) && requestedWidth >= 1
-    ? Math.round(requestedWidth)
-    : (native ? state.diskImage.width : diskPixels());
-  if (!native && !Number.isFinite(requestedWidth)) {
-    $('disk-px').value = String(width);
-  }
-  // The cache key is every input the render depends on -- the moment, the size,
-  // the light and the compute budget.  Keying only on the moment used to mean
-  // that switching the Earth off and pressing save handed back the *old*
-  // preview's bytes, because "nothing had changed".
-  const key = JSON.stringify([width, when, light, compute, component, hdr,
-    uncapped, state.diskMirror]);
-  let source = native
-    ? {
-      key: 'native',
-      url: state.downloads.disk || null,
-      image: state.diskImage,
-      geometry: state.geometry,
-    }
-    : (state.diskExport && state.diskExport.key === key ? state.diskExport : null);
-  if (!source) {
-    busy('disk-busy', true);
-    $('disk-save').disabled = true;
-    const progress = startRenderProgress(width * width, 1, `整月面 ${width} px`);
-    setStatus(`按 ${width}×${width} px 渲染整月面…`, 'busy');
-    try {
-      const payload = await post('/api/disk', {
-        when,
-        mirror: state.diskMirror,
-        ...light,
-        ...compute,
-        component,
-        ...(hdr ? { hdr } : {}),
-        ...(uncapped ? { uncapped: true } : {}),
-        preview: { width, samples: 1, shadow_steps: 64 },
-      }, options.signal);
-      finishRenderProgress(progress, width * width, 1, `${width}×${width} px`);
-      source = {
-        key, url: payload.image, image: await loadImage(payload.image),
-        // The geometry belongs to *this* render, not to whatever the preview
-        // was last aimed at: its disk_radius_fraction is what tells the
-        // centring how much of the frame the whole Moon covers.
-        geometry: payload.geometry || null,
-      };
-      state.diskExport = source;
-      // The gain map travels with the render it belongs to.  It is a statement
-      // about the scene, so only the renderer can make it; the page's job is
-      // to draw the names on the SDR picture and hand both to the encoder.
-      state.diskHdr = payload.hdr || null;
-      describeEarthshine(payload.geometry && payload.geometry.earthshine,
-        payload.geometry || {});
-    } catch (error) {
-      clearInterval(renderTimer);
-      $('render-progress').classList.remove('on');
-      setProgressBar(0);
-      showProgress(false);
-      setStatus('整月面渲染失败：' + String(error.message || error), 'error');
-      return;
-    } finally {
-      busy('disk-busy', false);
-      $('disk-save').disabled = false;
-    }
-  }
+  const mirror = replay?.mirror ?? state.diskMirror;
+  const renderKey = JSON.stringify([when, light, compute, mirror]);
+  const width = generate ? options.width : options.exportWidth ?? diskPixels();
   const format = SAVE_FORMATS[$('disk-format').value] || SAVE_FORMATS.png;
-  // Names need the gazetteer plan; geometric marks do not.  They share the
-  // export switch but not the master label switch, so a reader who only
-  // switched on the terminator can still save it into the file.
-  const annotate = $('disk-annotated').checked && state.labelsOn;
-  const wantMarks = $('disk-annotated').checked && marksWanted();
-  // 显示掩星 rides with the geometric layer in the saved file.
-  const wantOccultation = $('disk-annotated').checked && state.occultationTrack
-    && !!state.planetTrack;
+  const opaque = !diskTransparent();
+  const hdr = diskHdrRequest();
+  const cachedHdr = state.diskHdr;
+  if (hdr && !rerender && (!cachedHdr?.gain || Number(cachedHdr.stops) !== hdr.stops)) {
+    setStatus('请先更新月面以生成所选动态范围的 HDR 预览', 'error');
+    return;
+  }
+  const name = `moon-disk-${width}.${format.extension}`;
+  const annotate = state.labelsOn;
+  const wantMarks = marksWanted();
+  const wantOccultation = state.occultationTrack && !!state.planetTrack;
   const annotated = annotate || wantMarks || wantOccultation;
-  const suffix = component === 'image' ? '' : '-' + component;
-  const componentName = component === 'sunlit' ? '只出阳光分量' : '';
-  const name = `moon-disk${suffix}-${width}.${format.extension}`;
-  // 以亮面为中心: only meaningful without earthshine (with it the whole disk is
-  // lit and the centroid is the middle anyway), and only when the reader asks.
-  // The new centre is the whole disk outline pulled halfway towards the lit
-  // side's brightness centroid, and only sideways: see litCentre().
-  let centred = null;
-  let shift = null;
-  if ($('disk-centre-lit').checked && !annotate && !wantMarks
-      && !wantOccultation && state.diskMirror === 'none') {
-    const fraction = source.geometry && source.geometry.disk_radius_fraction;
-    const centre = litCentre(source.image, fraction);
-    if (centre) {
-      const shiftX = Math.round(centre.x - source.image.width / 2);
-      if (shiftX) {
-        centred = centreOnLit(source.image, shiftX, 0);
-        shift = { dx: shiftX, dy: 0 };
-        setStatus(`已按全月面轮廓与亮面重心平移 ${-shiftX} px（只做水平移动）`);
-      }
-    }
-  }
-  // 边缘平滑 belongs to the file as much as to the preview; it is applied here
-  // rather than in the renderer because it is a property of the picture, and
-  // the *same* value is already on screen.
+  const savedEarthshine = generate ? light.earthshine.on : state.geometry?.earthshine?.earthshine_on;
+  const centreLit = $('disk-centre-lit').checked && savedEarthshine === false
+    && !annotated && mirror === 'none';
   const smooth = diskSmoothPx();
-  if (centred && !hdr) {
-    downloadUrl(URL.createObjectURL(canvasBlob(smoothImage(centred, smooth), format)), name);
-    setStatus(`已保存 ${name}（${width}×${width} px，以亮面为中心` +
-      `${componentName ? '，' + componentName : ''}）`);
+  const scale = diskAngularScale();
+  if (!rerender && opaque && width === (state.diskWidth || state.diskImage.width) && format.extension === 'png'
+      && !annotated && !centreLit && !smooth && !hdr && scale === 1) {
+    downloadUrl(base, name);
+    setStatus(`已保存 ${name}（${width}×${width} px）`);
     return;
   }
-  if (!centred && !annotate && !wantMarks && !wantOccultation && !hdr
-      && !smooth && state.diskMirror === 'none'
-      && format.type === 'image/png' && source.url) {
-    // Nothing to draw on it: the render *is* the file, at full resolution and
-    // without passing through a canvas that a 10 000 px picture may not fit in.
-    downloadUrl(source.url, name);
-    setStatus(`已保存 ${name}（${width}×${width} px${componentName ? '，' + componentName : ''}）`);
-    return;
-  }
-  let plan = null;
-  if (annotate) {
-    // A locked layout is not re-laid-out at the export's resolution: it is
-    // scaled, so the file carries the arrangement the reader locked rather than
-    // the one the avoidance algorithm would choose for a bigger frame.
-    plan = lockedDiskPlan(when, width);
-    if (plan) {
-      setStatus(`正在按 ${width} px 缩放锁定的地貌标注…`, 'busy');
-    } else {
-      setStatus(`正在按 ${width} px 重排地貌标注…`, 'busy');
-      // The reader's own nudges and put-away names travel to the file: the export
-      // is composed from the server's plan, not from the screen, so without this
-      // a name dragged into place would jump back in the saved picture.
-      plan = await diskLabelsAt(width, when);
-    }
-    plan = applyLabelEdits(plan, 'disk');
-  }
+
+  const button = $('disk-save');
+  button.disabled = true;
+  const samples = generate ? Number($('out-samples').value) || 1 : replay?.preview?.samples || 1;
+  const shadowSteps = generate ? shadowStepsPayload() || 64 : 64;
+  const renderWidth = replay?.preview?.width || width;
+  const cost = renderWidth * renderWidth * samples * samples;
+  const progress = rerender && startRenderProgress(cost, 1, `整月面 ${width} px`);
   try {
-    const style = labelStyleForFrame('disk', width / Math.max(1, DISK.width));
-    // The export lays the manual anchors out at the export's own type size,
-    // scaled from the preview just as the landform plan is.
-    const exportFont = plan && plan.font_px
-      ? plan.font_px : labelFrameFontPx('disk') * (width / Math.max(1, DISK.width));
-    if (annotate) {
-      plan = fitPlanToFrame(plan, width, width);
-      plan = withManualPlan(plan, 'disk', { ...style, fontPx: exportFont },
-                            width, width);
-      plan = mirroredPlan(plan, state.diskMirror);
-    }
-    const canvas = centred || composeImage(source.image, width, width, plan,
-      style, null,
-      (wantMarks || wantOccultation) ? {
-        fontPx: plan ? plan.font_px : exportFont,
-        marks: wantMarks,
-        occultation: wantOccultation,
-      } : null, false, smooth, 'none');
-    if (hdr) {
-      // The gain map comes from the render that made this frame.  If it is not
-      // here, say *that* rather than posting a request the server can only
-      // reject with a message about the other field.
-      if (!state.diskHdr || !state.diskHdr.gain) {
-        throw new Error('这一帧没有带回 HDR 增益图，请重新渲染后再保存');
+    setStatus(`正在${generate ? '生成' : '保存'} ${width}×${width} px 全月面…`, 'busy');
+    const manualSun = state.diskRenderRequest?.manual_sun;
+    const overlay = annotated
+      ? await diskExportOverlay(when, annotate, wantMarks, wantOccultation, options.signal, manualSun) : null;
+    checkDiskAbort(options.signal);
+    const adopt = generate && options.useAsPreview && width <= DISK_BASE_MAX_PX;
+    const centre = centreLit && !rerender
+      ? litCentre(state.diskImage, state.geometry?.disk_radius_fraction) : null;
+    const large_export = {
+      width, format: format.extension, background: opaque, preview: adopt, centre_lit: centreLit, smooth, overlay,
+      angular_scale: scale, download_only: !adopt,
+      ...(centre ? { shift_x: Math.round((centre.x / state.diskImage.width - 0.5) * width) } : {}),
+      ...(!rerender && hdr ? { hdr: cachedHdr } : {}),
+    };
+    const path = rerender ? '/api/disk' : '/api/disk/export';
+    const request = generate ? {
+      when, mirror, ...light, ...compute, uncapped: options.uncapped,
+      preview: { width, mode: 'hi_custom', samples, shadow_steps: shadowSteps },
+    } : { ...replay, ...eclipsePhotoPayload() };
+    const body = rerender ? {
+      ...request, ...(options.preempt ? { preempt: true } : {}), ...(hdr ? { hdr } : {}), large_export,
+    } : { base, large_export };
+    if (generate) large_export.angular_scale = $('disk-angular-scale')?.getAttribute('aria-pressed') === 'true' ? null : 1;
+    if (adopt) {
+      const payload = await post(path, body, options.signal);
+      checkDiskAbort(options.signal);
+      const stillCurrent = () => renderKey === JSON.stringify(
+        [whenPayload(), diskLightPayload(), computePayload(), state.diskMirror]);
+      try {
+        if (payload.image && stillCurrent()) {
+          const image = await loadImage(payload.image, options.signal);
+          checkDiskAbort(options.signal);
+          if (stillCurrent()) {
+            state.diskHdr = null;
+            adoptDiskFrame(image, payload.geometry, request, payload.image, width);
+            if (state.view3d) setView3d(false);
+            void refreshLabels();
+          }
+        }
+      } finally {
+        if (!options.signal?.aborted) downloadUrl(payload.export, name);
       }
-      setStatus(`正在写 HDR 的 ${name}…`, 'busy');
-      const encoded = await post('/api/hdr/jpeg', {
-        base: canvas.toDataURL('image/png'),
-        gain: state.diskHdr.gain,
-        metadata: state.diskHdr.metadata,
-        shift: shift ? [shift.dx, shift.dy] : [0, 0],
-        quality: 95,
-      });
-      downloadUrl(encoded.image, name);
-      setStatus(`已保存 ${name}（${width}×${width} px，HDR` +
-        `${annotated ? '，含标注' : ''}${componentName ? '，' + componentName : ''}）`);
-      return;
+    } else {
+      const response = await postResponse(path, body, options.signal);
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.error || response.statusText);
+      }
+      const blob = await response.blob();
+      checkDiskAbort(options.signal);
+      const url = URL.createObjectURL(blob);
+      try {
+        downloadUrl(url, name);
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      }
     }
-    downloadUrl(URL.createObjectURL(canvasBlob(canvas, format)), name);
-    setStatus(`已保存 ${name}（${width}×${width} px${annotated ? '，含标注' : ''}` +
-      `${componentName ? '，' + componentName : ''}）`);
+    if (progress) finishRenderProgress(progress, cost, 1, `${width}×${width} px`);
+    setStatus(`已保存 ${name}（${width}×${width} px${annotated ? '，含标注' : ''}）`);
   } catch (error) {
-    setStatus('合成失败：' + String(error.message || error) +
-      '　可以调小保存分辨率或关掉「地貌」再试。', 'error');
+    if (progress) clearRenderProgress(progress);
+    if (options.signal?.aborted || error?.name === 'AbortError') throw error;
+    setStatus('全月面保存失败：' + String(error.message || error), 'error');
+  } finally {
+    button.disabled = false;
   }
+}
+
+async function diskExportOverlay(when, annotate, wantMarks, wantOccultation, signal, manualSun) {
+  const side = 2400;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = side;
+  const ctx = canvas.getContext('2d');
+  const scale = side / Math.max(1, DISK.width);
+  const style = labelStyleForFrame('disk', scale);
+  const lightMatches = JSON.stringify(manualSun || null)
+    === JSON.stringify(state.diskRenderRequest?.manual_sun || null);
+  let font = labelFrameFontPx('disk') * scale;
+  if (annotate) {
+    let plan = (lightMatches && lockedDiskPlan(when, side))
+      || await diskLabelsAt(side, when, signal, manualSun);
+    checkDiskAbort(signal);
+    plan = fitPlanToFrame(applyLabelEdits(plan, 'disk'), side, side);
+    plan = withManualPlan(plan, 'disk', style, side, side);
+    if (plan) {
+      paintLabels(ctx, mirroredPlan(plan, state.diskMirror), style);
+      font = plan.font_px || font;
+    }
+  }
+  if (wantMarks) {
+    let geometry = state.geometry;
+    if (!geometry || !lightMatches || JSON.stringify(state.diskWhen) !== JSON.stringify(when)) {
+      geometry = (await post('/api/moon-report', {when, manual_sun: manualSun}, signal)).geometry;
+      checkDiskAbort(signal);
+      geometry.disk_radius_fraction = state.geometry?.disk_radius_fraction || 0.47;
+    }
+    drawDiskMarks(ctx, font, diskGeomFor(side, side, geometry), geometry);
+  }
+  if (wantOccultation) drawOccultationOverlay(ctx, 'disk',
+    {width: side, height: side}, 'none', false, font);
+  return canvas.toDataURL('image/png');
 }
 
 /** The HDR block for a disk render, or null when the file is not a JPEG HDR.
@@ -8101,6 +8580,13 @@ function updateDiskHdrControls() {
   const on = jpeg && $('disk-hdr').checked;
   $('disk-hdr-label').hidden = !jpeg;
   $('disk-hdr-stops-label').hidden = !on;
+  $('disk-background').disabled = format.extension !== 'png';
+}
+
+function updateDiskEclipseControls() {
+  const strength = $('eclipse-photo-strength');
+  strength.disabled = !$('eclipse-photo-hdr').checked;
+  $('eclipse-photo-strength-out').textContent = strength.value + '%';
 }
 
 /* How far the saved frame is moved from the whole-disk centre towards the lit
@@ -8211,25 +8697,6 @@ function litCentreFromPixels(data, probe, diskRadiusFraction) {
   };
 }
 
-/** Move a picture so its chosen centre sits in the middle, on black.
- *
- * The Moon is not always in the middle of its own frame: a crescent sits off to
- * one side of the disk the frame was aimed at, and a saved picture with two
- * thirds of it empty is not what the reader asked for.  The background is
- * painted black rather than left transparent, because that is what the frame
- * *is* -- the sky the Moon is in.
- */
-function centreOnLit(image, shiftX, shiftY) {
-  const canvas = document.createElement('canvas');
-  canvas.width = image.width;
-  canvas.height = image.height;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#000000';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.drawImage(image, -shiftX, -shiftY);
-  return canvas;
-}
-
 /** data: URLs are what the canvas hands back; a Blob is what a download wants. */
 function dataUrlToBlob(url) {
   const [head, body] = String(url).split(',');
@@ -8287,63 +8754,35 @@ function magnifierView(availW, availH) {
   // The two are the same size in normal running, but nothing enforces it, and a
   // mismatch used to shift the window onto a different part of the Moon; the
   // ratio costs one division and removes the class of bug.
-  const ratio = source && DISK.width ? source.width / DISK.width : 1;
-  let centreX = box ? box.centre.x * ratio : (source ? source.width / 2 : 0);
-  let centreY = box ? box.centre.y * ratio : (source ? source.height / 2 : 0);
+  const sourceWidth = source ? source.naturalWidth || source.width : 0;
+  const sourceHeight = source ? source.naturalHeight || source.height : 0;
+  const ratio = sourceWidth && DISK.width ? sourceWidth / DISK.width : 1;
+  let centreX = box ? box.centre.x * ratio : sourceWidth / 2;
+  let centreY = box ? box.centre.y * ratio : sourceHeight / 2;
   // The preview bitmap is already mirrored by the renderer.  The selection is
   // stored in the unmirrored sky frame, so its centre has to be mirrored into
   // the bitmap's coordinates before the crop is taken.  A mirror also reverses
   // the apparent roll of the box.
   let rotation = box ? box.rotation : 0;
   if (source && state.diskMirror === 'horizontal') {
-    centreX = (source.width - 1) - centreX;
+    centreX = sourceWidth - 1 - centreX;
     rotation = -rotation;
   } else if (source && state.diskMirror === 'vertical') {
-    centreY = (source.height - 1) - centreY;
+    centreY = sourceHeight - 1 - centreY;
     rotation = -rotation;
   }
-  let halfW = box ? box.halfW * ratio : Math.max(1, (source ? source.width : availW) / 2);
-  let halfH = box ? box.halfH * ratio : Math.max(1, (source ? source.height : availH) / 2);
-  // A corrected rectangle's *selection* is the irregular preimage of the ground
-  // box, and it is larger than the nominal sky box the handles sit on.  The
-  // high-resolution render uses the preimage's effective extent; the live
-  // window has to use the same one or it shows only the middle of what the
-  // reader selected.  Centre stays on the target.
-  if (selectionCorrected() && !selectionEllipse() && box) {
-    const bounds = correctedSkyBounds();
-    const half = selectionSkyHalfAngles();
-    if (bounds && half && half.w > 0 && half.h > 0) {
-      halfW = Math.max(1, bounds.halfU / Math.tan(half.w) * box.halfW * ratio);
-      halfH = Math.max(1, bounds.halfV / Math.tan(half.h) * box.halfH * ratio);
-    }
-  }
+  let halfW = box ? box.halfW * ratio : Math.max(1, (sourceWidth || availW) / 2);
+  let halfH = box ? box.halfH * ratio : Math.max(1, (sourceHeight || availH) / 2);
   // Exact frame: the close-up must show the same ground the render will.
   const margin = MAGNIFY_FIT_MARGIN;
   const width = 2 * halfW * margin;
   const height = 2 * halfH * margin;
   const scale = Math.max(0.02, Math.min((availW - 2) / width, (availH - 2) / height));
-  let frameWidth = Math.max(24, Math.round(width * scale));
-  let frameHeight = Math.max(24, Math.round(height * scale));
-  // A corrected ellipse's render frame is the *sky footprint* of the ground
-  // patch, not the selection box.  The high-resolution frame has always used
-  // that aspect; the live window used the box, so the two showed different
-  // fields of view around the same ellipse.
-  if (selectionGroundEllipse()) {
-    const frameAspect = selectionAspect();   // height / width
-    if (Number.isFinite(frameAspect) && frameAspect > 0) {
-      let w = Math.max(24, availW - 2);
-      let h = w * frameAspect;
-      if (h > availH - 2) {
-        h = Math.max(24, availH - 2);
-        w = h / frameAspect;
-      }
-      frameWidth = Math.round(w);
-      frameHeight = Math.round(h);
-    }
-  }
+  const frameWidth = Math.max(24, Math.round(width * scale));
+  const frameHeight = Math.max(24, Math.round(height * scale));
   return {
     fit: true, box, centreX, centreY, halfW, halfH, ratio,
-    rotation: box ? box.rotation : 0,
+    rotation,
     scale,                                   // screen pixels per image pixel
     width: frameWidth,
     height: frameHeight,
@@ -8358,11 +8797,11 @@ function diskSourcePixels(source) {
   }
   try {
     const buffer = document.createElement('canvas');
-    buffer.width = source.width;
-    buffer.height = source.height;
+    buffer.width = Math.min(source.naturalWidth || source.width, DISK_CANVAS_LIMIT);
+    buffer.height = Math.min(source.naturalHeight || source.height, DISK_CANVAS_LIMIT);
     const bctx = buffer.getContext('2d');
-    bctx.drawImage(source, 0, 0);
-    const data = bctx.getImageData(0, 0, source.width, source.height).data;
+    bctx.drawImage(source, 0, 0, buffer.width, buffer.height);
+    const data = bctx.getImageData(0, 0, buffer.width, buffer.height).data;
     // A canvas that was read before the image decoded comes back all zero.
     // Do not cache that as if it were the picture: the caller will use the
     // ordinary crop and try again on the next redraw.
@@ -8372,96 +8811,11 @@ function diskSourcePixels(source) {
     }
     if (!any) return null;
     state.magnifySource = source;
-    state.magnifyPixels = { width: source.width, height: source.height, data };
+    state.magnifyPixels = { width: buffer.width, height: buffer.height, data };
     return state.magnifyPixels;
   } catch (error) {
     return null;
   }
-}
-
-/** Draw the corrected ground patch as a standard ellipse.
- *
- * The ordinary close-up is a crop of the photograph, so near the limb it shows
- * the ground foreshortened.  A projection-corrected selection is a patch of
- * ground: here it is resampled through the tangent plane, which turns the
- * deformed footprint back into the ellipse the reader selected.  The mask is a
- * plain screen ellipse; the picture inside turns with the selection.
- */
-function drawCorrectedMagnifier(ctx, canvas, view, source, ellipse) {
-  const pixels = diskSourcePixels(source);
-  if (!pixels) return false;
-  // Use the whole window, as the high-resolution frame does, and fit the
-  // ground ellipse inside it.  Filling the window with the ellipse instead
-  // made the live close-up a different field of view from the render.
-  const outW = Math.max(8, canvas.width);
-  const outH = Math.max(8, canvas.height);
-  const aspect = ellipse.halfW / Math.max(ellipse.halfH, 1e-9);
-  let ellipseW = outW;
-  let ellipseH = outW / Math.max(aspect, 1e-9);
-  if (ellipseH > outH) {
-    ellipseH = outH;
-    ellipseW = outH * aspect;
-  }
-  const halfW = Math.max(ellipseW / 2, 1e-9);
-  const halfH = Math.max(ellipseH / 2, 1e-9);
-  const graphic = ctx.createImageData(outW, outH);
-  const data = graphic.data;
-  const geom = diskGeom();
-  const { k, s } = cameraScale(geom);
-  const { forward, right, up } = cameraBasis(geom);
-  const camera = ellipse.camera;
-  const radiusKm = camera.radiusKm;
-  const ratio = source && DISK.width ? source.width / DISK.width : 1;
-  let written = 0;
-  for (let py = 0; py < outH; py += 1) {
-    const v = (outH / 2 - (py + 0.5)) / halfH;
-    for (let px = 0; px < outW; px += 1) {
-      const u = ((px + 0.5) - outW / 2) / halfW;
-      if (u * u + v * v > 1.0) continue;
-      const gx = u * ellipse.halfW;
-      const gy = v * ellipse.halfH;
-      const height = Math.sqrt(Math.max(0, radiusKm * radiusKm - gx * gx - gy * gy));
-      const point = [
-        height * camera.up0[0] + gx * camera.u[0] + gy * camera.v[0],
-        height * camera.up0[1] + gx * camera.u[1] + gy * camera.v[1],
-        height * camera.up0[2] + gx * camera.u[2] + gy * camera.v[2],
-      ];
-      const divisor = 1 + k * dot3(point, forward);
-      if (!(divisor > 1e-9)) continue;
-      const sx = (geom.cx + geom.radius * s * dot3(point, right) / divisor) * ratio;
-      const sy = (geom.cy - geom.radius * s * dot3(point, up) / divisor) * ratio;
-      const x0 = Math.floor(sx);
-      const y0 = Math.floor(sy);
-      if (x0 < 0 || y0 < 0 || x0 >= pixels.width - 1 || y0 >= pixels.height - 1) continue;
-      const fx = sx - x0;
-      const fy = sy - y0;
-      const base = (y0 * pixels.width + x0) * 4;
-      const next = base + 4;
-      const below = base + pixels.width * 4;
-      const belowNext = below + 4;
-      const index = (py * outW + px) * 4;
-      for (let channel = 0; channel < 3; channel += 1) {
-        const top = pixels.data[base + channel] * (1 - fx)
-          + pixels.data[next + channel] * fx;
-        const bottom = pixels.data[below + channel] * (1 - fx)
-          + pixels.data[belowNext + channel] * fx;
-        data[index + channel] = top * (1 - fy) + bottom * fy;
-      }
-      data[index + 3] = 255;
-      written += 1;
-    }
-  }
-  // A genuinely black patch (the night side) is a valid answer, so only an
-  // empty warp falls back.  The old mean-luminance test sent a dark corrected
-  // ellipse down the uncorrected path, where the mask no longer fitted the
-  // window and the field appeared sliced at the top and bottom.
-  if (!written) return false;
-  const buffer = document.createElement('canvas');
-  buffer.width = outW;
-  buffer.height = outH;
-  buffer.getContext('2d').putImageData(graphic, 0, 0);
-  ctx.drawImage(buffer, 0, 0);
-  return true;
 }
 
 /** Bilinear RGBA sample from a flat image; returns false when out of bounds. */
@@ -8518,9 +8872,11 @@ function sampleGlobeTexture(pixels, width, height, lon, lat, out, index) {
  * exactly at the limb.  Pick one source for the whole patch: the flat preview
  * when every point is on its near side, otherwise the global texture.
  */
-function patchFitsFlatPreview(camera, x0, x1, y0, y1, ellipse) {
-  if (!state.diskImage) return false;
-  const ratio = state.diskImage.width / Math.max(1, DISK.width);
+function patchFitsFlatPreview(camera, x0, x1, y0, y1, ellipse, flat = state.diskImage) {
+  if (!flat) return false;
+  const width = flat.naturalWidth || flat.width;
+  const height = flat.naturalHeight || flat.height;
+  const ratio = width / Math.max(1, DISK.width);
   const cx = 0.5 * (x0 + x1);
   const cy = 0.5 * (y0 + y1);
   const halfW = 0.5 * (x1 - x0);
@@ -8540,23 +8896,17 @@ function patchFitsFlatPreview(camera, x0, x1, y0, y1, ellipse) {
       const sx = projected.x * ratio;
       const sy = projected.y * ratio;
       if (sx < 3 || sy < 3
-          || sx >= state.diskImage.width - 4
-          || sy >= state.diskImage.height - 4) return false;
+          || sx >= width - 4 || sy >= height - 4) return false;
     }
   }
   return true;
 }
 
-/** The live close-up while the full disk is a globe.
- *
- * A crop of the globe still carries the sphere's perspective.  The window is
- * instead resampled through the selection's ground plane: every output pixel
- * names a point on the sphere, and the flat preview or the global texture is
- * sampled there.  That is the same projection correction the flat magnifier
- * applies to an ellipse, extended to the 3D rectangle.
- */
-function drawGlobeMagnifier(canvas, info, availW, availH, dpr) {
-  if (!state.view3d || !state.selection || !state.geometry) return false;
+/** Resample any corrected live close-up into its ground plane. */
+let liveZoom = 1;
+
+function drawGroundMagnifier(canvas, info, availW, availH, dpr) {
+  if (!state.selection || !state.geometry || !selectionCorrected()) return false;
   const box = selectionGroundBox();
   if (!box) return false;
   const { camera, x0, x1, y0, y1 } = box;
@@ -8571,15 +8921,15 @@ function drawGlobeMagnifier(canvas, info, availW, availH, dpr) {
     height = Math.max(24, Math.round(availH - 2));
     width = Math.round(height * aspect);
   }
-  const outW = Math.max(8, width);
-  const outH = Math.max(8, height);
+  const outW = Math.max(8, Math.round(width * dpr));
+  const outH = Math.max(8, Math.round(height * dpr));
   const flat = state.diskImage ? diskSourcePixels(state.diskImage) : null;
-  const texture = state.globeTexturePixels || null;
+  const texture = state.view3d ? state.globeTexturePixels : null;
   const texW = state.globeTexture ? state.globeTexture.width : 0;
   const texH = state.globeTexture ? state.globeTexture.height : 0;
   if (!flat && !(texture && texW && texH)) return false;
-  const useFlat = !!flat
-    && patchFitsFlatPreview(camera, x0, x1, y0, y1, ellipse);
+  const useFlat = !!flat && (!state.view3d
+    || patchFitsFlatPreview(camera, x0, x1, y0, y1, ellipse, flat));
   if (!useFlat && !(texture && texW && texH)) return false;
   const buffer = document.createElement('canvas');
   buffer.width = outW;
@@ -8591,48 +8941,44 @@ function drawGlobeMagnifier(canvas, info, availW, availH, dpr) {
   const centreY = 0.5 * (y0 + y1);
   const halfW = groundW / 2;
   const halfH = groundH / 2;
-  const ratio = state.diskImage && DISK.width
-    ? state.diskImage.width / DISK.width : 1;
-  let written = 0;
+  const ratio = flat ? flat.width / DISK.width : 1;
+  const geom = diskGeom();
+  const basis = cameraBasis(geom);
+  const groundStep = Math.max(groundW / outW, groundH / outH) / liveZoom;
   for (let py = 0; py < outH; py += 1) {
-    const v = (outH / 2 - (py + 0.5)) / (outH / 2);
+    const gy = centreY + (outH / 2 - py - 0.5) * groundStep;
+    const v = (gy - centreY) / halfH;
     for (let px = 0; px < outW; px += 1) {
-      const u = ((px + 0.5) - outW / 2) / (outW / 2);
-      if (ellipse && u * u + v * v > 1.0) continue;
-      const gx = centreX + u * halfW;
-      const gy = centreY + v * halfH;
-      const point = groundSurfacePoint(camera, gx, gy);
-      if (!point) continue;
-      const normal = unit3(point);
-      const [lon, lat] = lonLatFromVector(normal);
+      const gx = centreX + (px + 0.5 - outW / 2) * groundStep;
+      const u = (gx - centreX) / halfW;
+      if (Math.abs(u) > 1 || Math.abs(v) > 1 || (ellipse && u * u + v * v > 1)) continue;
       const index = (py * outW + px) * 4;
-      let writtenThis = false;
       if (useFlat) {
-        const projected = projectSelenographic(lon, lat);
-        if (!projected.far) {
-          writtenThis = sampleRgba(flat.data, flat.width, flat.height,
-            projected.x * ratio, projected.y * ratio, data, index);
-        }
-      } else if (texture && texW && texH) {
-        writtenThis = sampleGlobeTexture(texture, texW, texH,
-          lon, lat, data, index);
+        const point = projectGroundPoint(camera, gx, gy, geom, basis);
+        if (!point) continue;
+        const shown = mirrorDiskPoint(point.x, point.y);
+        sampleRgba(flat.data, flat.width, flat.height,
+          shown.x * ratio - 0.5, shown.y * ratio - 0.5, data, index);
+      } else {
+        const point = groundSurfacePoint(camera, gx, gy);
+        if (!point) continue;
+        const [lon, lat] = lonLatFromVector(unit3(point));
+        sampleGlobeTexture(texture, texW, texH, lon, lat, data, index);
       }
-      if (writtenThis) written += 1;
     }
   }
-  if (!written) return false;
   bctx.putImageData(image, 0, 0);
-  canvas.width = Math.max(1, Math.round(outW * dpr));
-  canvas.height = Math.max(1, Math.round(outH * dpr));
-  canvas.style.width = outW + 'px';
-  canvas.style.height = outH + 'px';
+  canvas.width = outW;
+  canvas.height = outH;
+  canvas.style.width = width + 'px';
+  canvas.style.height = height + 'px';
   const ctx = canvas.getContext('2d');
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = '#07090d';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.imageSmoothingEnabled = true;
   ctx.drawImage(buffer, 0, 0, canvas.width, canvas.height);
-  if (info) info.textContent = '球面选框（投影修正）';
+  if (info) info.textContent = `${groundScaleText(groundW)} × ${groundScaleText(groundH)}　·　1 px = ${groundScaleText(groundStep * dpr)}`;
   return true;
 }
 
@@ -8648,8 +8994,9 @@ function drawMagnifier() {
   // and the typed fields below it.
   const box = panel.getBoundingClientRect ? panel.getBoundingClientRect() : null;
   const availW = Math.max(60, (box && box.width ? box.width : 240) - 8);
-  const availH = Math.max(60, (box && box.height ? box.height : 240) - 26);
-  if (drawGlobeMagnifier(canvas, info, availW, availH, dpr)) return;
+  const availH = Math.max(60, (box && box.height ? box.height : 240)
+    - (window.__MOON_WORKSPACE__ ? 8 : 26));
+  if (drawGroundMagnifier(canvas, info, availW, availH, dpr)) return;
   const view = magnifierView(availW, availH);
   canvas.width = Math.round(view.width * dpr);
   canvas.height = Math.round(view.height * dpr);
@@ -8663,91 +9010,28 @@ function drawMagnifier() {
     if (info) info.textContent = '等全月面渲染出来…';
     return;
   }
-  const correctedEllipse = selectionEllipse() && selectionCorrected();
-  let warped = false;
-  if (correctedEllipse) {
-    // A corrected ellipse is a patch of ground: resample it through its own
-    // tangent plane so the window shows a standard ellipse, not the
-    // foreshortened footprint of the photograph.  If the pixel cache cannot
-    // be read (a tainted or not-yet-decoded source), fall through to the
-    // ordinary crop instead of leaving a black panel.
-    const ellipse = selectionGroundEllipse();
-    if (ellipse) warped = drawCorrectedMagnifier(ctx, canvas, view, source, ellipse);
+  if (state.selection && selectionCorrected()) {
+    if (info) info.textContent = '当前底图无法显示所选区域';
+    return;
   }
-  if (!warped) {
-    // The frame the render will produce, drawn upright: image pixels -> box
-    // axes, scaled to the window.
-    ctx.save();
-    ctx.imageSmoothingEnabled = view.scale < 1;
-    ctx.translate(canvas.width / 2, canvas.height / 2);
-    ctx.scale(view.scale * dpr, view.scale * dpr);
-    // Canvas y runs down, so mapping the box's own axes onto the screen takes
-    // the same sign the selection box is drawn with, the other way round.
-    ctx.rotate(view.rotation);
-    ctx.translate(-view.centreX, -view.centreY);
-    ctx.drawImage(source, 0, 0);
-    ctx.restore();
-    if (selectionCorrected() && !selectionEllipse()) {
-      // Only the irregular rectangle is processed.  The window still covers
-      // the smallest box around it, and everything outside is black -- the
-      // same rule the high-resolution render applies on the server.
-      const outline = correctedBoundaryPixels();
-      if (outline) {
-        ctx.save();
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.scale(view.scale * dpr, view.scale * dpr);
-        ctx.rotate(view.rotation);
-        ctx.translate(-view.centreX, -view.centreY);
-        ctx.beginPath();
-        ctx.rect(-1e7, -1e7, 2e7, 2e7);
-        ctx.moveTo(outline[0].x * view.ratio, outline[0].y * view.ratio);
-        for (let index = 1; index < outline.length; index += 1) {
-          ctx.lineTo(outline[index].x * view.ratio,
-                     outline[index].y * view.ratio);
-        }
-        ctx.closePath();
-        ctx.fillStyle = '#07090d';
-        ctx.fill('evenodd');
-        ctx.restore();
-      }
-    }
-    if (selectionEllipse()) {
-      // A classic ellipse is a sky-plane shape, so the mask is simply the
-      // inscribed ellipse in the window; it may run past the limb with the
-      // picture, exactly like an uncorrected square box.  A corrected ellipse
-      // is the ground patch, and its standard ellipse has to be fitted inside
-      // the window -- using the box's half sizes made it taller than the
-      // window and sliced a strip off the top and bottom.
-      const ground = selectionGroundEllipse();
-      ctx.save();
-      if (ground) {
-        const aspect = ground.halfW / Math.max(ground.halfH, 1e-9);
-        const outW = canvas.width, outH = canvas.height;
-        let ellipseW = outW;
-        let ellipseH = outW / Math.max(aspect, 1e-9);
-        if (ellipseH > outH) {
-          ellipseH = outH;
-          ellipseW = outH * aspect;
-        }
-        ctx.beginPath();
-        ctx.rect(0, 0, outW, outH);
-        ctx.ellipse(outW / 2, outH / 2, ellipseW / 2, ellipseH / 2,
-          0, 0, Math.PI * 2);
-      } else {
-        ctx.translate(canvas.width / 2, canvas.height / 2);
-        ctx.scale(view.scale * dpr, view.scale * dpr);
-        ctx.beginPath();
-        ctx.rect(-1e7, -1e7, 2e7, 2e7);
-        // The transform has already moved the origin to the window centre and
-        // scaled it; using the source centre here put the ellipse off-canvas
-        // and filled the whole window with the outer rect.
-        ctx.ellipse(0, 0, view.halfW, view.halfH, 0, 0, Math.PI * 2);
-      }
-      ctx.fillStyle = '#07090d';
-      ctx.fill('evenodd');
-      ctx.restore();
-    }
+  ctx.save();
+  const scale = view.scale * liveZoom;
+  ctx.imageSmoothingEnabled = scale * dpr < 1;
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.scale(scale * dpr, scale * dpr);
+  ctx.rotate(view.rotation);
+  if (selectionEllipse()) {
+    ctx.beginPath();
+    ctx.ellipse(0, 0, view.halfW, view.halfH, 0, 0, Math.PI * 2);
+    ctx.clip();
+  } else if (view.box) {
+    ctx.beginPath();
+    ctx.rect(-view.halfW, -view.halfH, view.halfW * 2, view.halfH * 2);
+    ctx.clip();
   }
+  ctx.translate(-view.centreX, -view.centreY);
+  ctx.drawImage(source, 0, 0);
+  ctx.restore();
   if (!info) return;
   const kmPerImage = kilometresPerImagePixel(view.halfW);
   const parts = [];
@@ -8772,7 +9056,7 @@ function drawMagnifier() {
     parts.push('选框在月面之外');
   }
   if (kmPerImage) {
-    const km = kmPerImage / view.scale;
+    const km = kmPerImage / scale;
     parts.push(km < 1
       ? `1 px = ${(km * 1000).toFixed(km < 0.1 ? 1 : 0)} m`
       : `1 px = ${km.toFixed(3)} km`);
@@ -9063,14 +9347,11 @@ function fillPhaseFacts() {
   // page used to estimate it from the Moon's age, which is off by a day
   // whenever the conjunction falls late in the evening.
   const lunar = g.lunar;
-  const lunarName = lunar
-    ? (lunar.label_zh || lunarDayName(lunar.day))
-    : null;
-  set('phase-lunar', lunarName
-    ? `农历 ${lunarName}`
-    : (lunarDayNumber(phase.age_days) === null
-      ? '—' : `农历 ${lunarDayName(lunarDayNumber(phase.age_days))}`));
-  set('phase-illum', `${fmt(g.illuminated_percent, 1)}%`);
+  const lunarName = (state.moonLang === 'en' && lunar?.label_latin) || lunar?.label_zh
+    || lunarDayName(lunar?.day ?? lunarDayNumber(phase.age_days)) || '—';
+  set('phase-lunar', lunarName);
+  set('mi-lunar', lunarName);
+  set('phase-illum', `${fmt(phase.illuminated_percent_topo ?? g.illuminated_percent, 2)} %`);
   // Arcminutes only: the strip is a glance, and the arcsecond figure beside it
   // was four more digits for a number nobody reads there.
   set('phase-diameter', st.angular_diameter_arcsec === undefined
@@ -9081,11 +9362,11 @@ function fillPhaseFacts() {
   set('phase-dist-geo', fmt(st.geo_distance_km, 0));
   set('phase-dist-topo', fmt(st.topo_distance_km, 0));
   set('phase-elongation', st.elongation_deg === undefined
-    ? '—' : `${fmt(st.elongation_deg, 1)}°`);
-  set('phase-horizon', st.elevation_deg === undefined
-    ? '—' : `${fmt(st.elevation_deg, 1)}° / ${fmt(st.azimuth_deg, 1)}°`);
+    ? '—' : `${fmt(st.elongation_deg, 2)}°`);
+  set('phase-alt', st.elevation_deg === undefined ? '—' : `${fmt(st.elevation_deg, 2)}°`);
+  set('phase-az', st.azimuth_deg === undefined ? '—' : `${fmt(st.azimuth_deg, 2)}°`);
   set('phase-colong', lib.colongitude_deg === undefined
-    ? '—' : `${fmt(lib.colongitude_deg, 1)}°`);
+    ? '—' : `${fmt(lib.colongitude_deg, 2)}°`);
 }
 
 /** Paint one phase disc into a context, at whatever size it is given.
@@ -9144,10 +9425,16 @@ function drawPhaseStrip() {
   if (!geometry) return;
   const report = geometry.report || {};
   const phase = (report.state || {}).phase || {};
-  $('phase-name').textContent = phase.label || '月相';
-  // Age and the lunar-calendar date sit together in the title: they are the
-  // same fact told two ways, and the date is the one a Chinese reader plans by.
-  $('phase-age').textContent = `月龄 ${fmt(phase.age_days, 2)} d`;
+  const phaseLabel = phase.label || '月相';
+  const translated = $('phase-name').nextElementSibling;
+  if (translated?.classList.contains('workspace-phase-english')) {
+    const [local, english] = phaseLabel.split(' / ');
+    $('phase-name').textContent = local;
+    translated.textContent = english || '';
+  } else {
+    $('phase-name').textContent = phaseLabel;
+  }
+  $('phase-age').textContent = `${fmt(phase.age_days, 2)} d`;
   fillPhaseFacts();
 }
 
@@ -9180,12 +9467,17 @@ function skyClamp(value, low, high) {
 }
 
 /** The chart's own box, inside whatever area the canvas has. */
-function skyPlotLayout(area) {
+function skyPlotLayout(area, view = null) {
   const width = Math.max(10, area.w - SKY_MARGIN.left - SKY_MARGIN.right);
-  const height = Math.max(10, area.h - SKY_MARGIN.top - SKY_MARGIN.bottom);
+  const availableHeight = Math.max(10, area.h - SKY_MARGIN.top - SKY_MARGIN.bottom);
+  // Keep both axes at the same angular scale when the physical altitude
+  // limit leaves less vertical space than the full azimuth track needs.
+  const height = view?.elMin === -90 && view.elMax === 90
+    ? Math.min(availableHeight, width * 180 / (view.azMax - view.azMin))
+    : availableHeight;
   return {
     x: area.x + SKY_MARGIN.left,
-    y: area.y + SKY_MARGIN.top,
+    y: area.y + SKY_MARGIN.top + (availableHeight - height) / 2,
     w: width,
     h: height,
   };
@@ -9449,6 +9741,16 @@ function skyEnsureView(plot, data, options) {
     // centre.  Grow the short axis rather than fitting from one of them: a
     // fit would crop whichever track this resized view was framing.
     skyGrowAspect(view, aspect);
+  }
+  if (view.elMax - view.elMin >= 180) {
+    view.elMin = -90;
+    view.elMax = 90;
+  } else if (view.elMax > 90) {
+    view.elMin -= view.elMax - 90;
+    view.elMax = 90;
+  } else if (view.elMin < -90) {
+    view.elMax -= view.elMin + 90;
+    view.elMin = -90;
   }
   return view;
 }
@@ -9937,7 +10239,7 @@ function skyPaintEdgeHandles(ctx, plot, hovered) {
 
 /** Everything inside the canvas.  Returns the plot rectangle. */
 function paintSkyChart(ctx, area, data, view, options) {
-  const plot = skyPlotLayout(area);
+  const plot = skyPlotLayout(area, view);
   state.skyTextBoxes = [];
   state.skyTitleBoxes = [];
   const projection = skyProjection(plot, view);
@@ -10338,7 +10640,6 @@ function drawSky() {
   state.skyLayout = painted.plot;
   state.skyProjection = painted.projection;
   $('sky-empty').hidden = true;
-  $('sky-mode').textContent = options.closeup ? '轨迹特写' : '地平线视图';
   fillSkySummary(state.sky);
 }
 
@@ -10452,7 +10753,7 @@ function syncSkyTimeToMain() {
   }
   const offset = Number($('sky-tz').value);
   const zone = Number.isFinite(offset) ? offset : 0;
-  $('when').value = local;
+  writeWhenField(local);
   $('tz').value = (zone >= 0 ? '+' : '') + String(zone);
   state.timeMode = 'manual';
   autoRefresh();
@@ -10461,14 +10762,6 @@ function syncSkyTimeToMain() {
 }
 
 /** Walk the window's instant by one nudge step, then redraw. */
-function setSkyNudgeOpen(open) {
-  state.skyNudgeOpen = !!open;
-  const wrap = $('sky-nudge');
-  const button = $('sky-nudge-toggle');
-  if (wrap) wrap.hidden = !state.skyNudgeOpen;
-  if (button) button.setAttribute('aria-expanded', String(state.skyNudgeOpen));
-}
-
 function nudgeSky(step) {
   const next = shiftInstant(skyFieldsValue() || $('when').value, step);
   if (!next) return;
@@ -10556,7 +10849,6 @@ function openSky() {
   if (!skyFieldsValue()) skyFieldsFromMain();
   $('sky-backdrop').hidden = false;
   positionSkyWindow(false);
-  setSkyNudgeOpen(false);
   $('sky-close').focus();
   refreshSky();
 }
@@ -10567,7 +10859,7 @@ function closeSky() {
   state.skyDrag = null;
   state.skyHoverEdge = null;
   $('sky-backdrop').hidden = true;
-  $('sky-open').focus();
+  ($('workspace-features-toggle') || $('sky-open')).focus();
 }
 
 /* ── mouse: window edges, plot edges, pan and zoom ─────────────────────── */
@@ -10707,11 +10999,11 @@ function skyDragPlot(event) {
     skyFitAspectFromAz(updated, plot.w / Math.max(1, plot.h));
   } else if (drag.edge === 'top') {
     updated.elMax = view.elMax - dy / Math.max(1, plot.h) * elSpan;
-    updated.elMax = Math.max(updated.elMax, updated.elMin + 0.5);
+    updated.elMax = skyClamp(updated.elMax, updated.elMin + 0.5, 90);
     skyFitAspectFromEl(updated, plot.w / Math.max(1, plot.h));
   } else if (drag.edge === 'bottom') {
     updated.elMin = view.elMin - dy / Math.max(1, plot.h) * elSpan;
-    updated.elMin = Math.min(updated.elMin, updated.elMax - 0.5);
+    updated.elMin = skyClamp(updated.elMin, -90, updated.elMax - 0.5);
     skyFitAspectFromEl(updated, plot.w / Math.max(1, plot.h));
   }
   state.skyView = updated;
@@ -10729,7 +11021,9 @@ function skyCanvasWheel(event) {
   const projection = skyProjection(plot, view);
   const azAt = projection.az(point.x);
   const elAt = projection.el(point.y);
-  const scale = event.deltaY > 0 ? 1.16 : 1 / 1.16;
+  const scale = event.deltaY > 0
+    ? Math.min(1.16, 180 / (view.elMax - view.elMin)) : 1 / 1.16;
+  if (scale === 1) return;
   const azSpan = (view.azMax - view.azMin) * scale;
   const elSpan = (view.elMax - view.elMin) * scale;
   // One factor for both axes, so a zoom never breaks the equal-scale promise;
@@ -12736,7 +13030,6 @@ function drawCurve() {
   state.curveSeries = painted.series;
   $('curve-empty').hidden = true;
   metrics.canvas.style.cursor = options.locked ? 'default' : 'crosshair';
-  $('curve-mode').textContent = curveChartName(options);
   curveSyncSeriesOptions();
   curveSyncRangeSeries();
   fillCurveSummary(state.curve, options);
@@ -12881,7 +13174,7 @@ function syncCurveControls() {
     || options.kind === 'geometry');
   $('curve-this-year').hidden = !(options.kind === 'sun8'
     || options.kind === 'geometry' || options.kind === 'libration');
-  $('curve-nudge').hidden = !timed || !state.curveNudgeOpen;
+  $('curve-nudge').hidden = !timed;
   $('curve-phase-label').hidden = options.kind !== 'moon8';
   $('curve-phase-outline-label').hidden = options.kind !== 'moon8';
   $('curve-phase-size-label').hidden = options.kind !== 'moon8';
@@ -12916,7 +13209,6 @@ function syncCurveControls() {
     option.disabled = options.kind !== 'geometry';
   }
 
-  $('curve-mode').textContent = curveChartName(options);
   curveSyncAnimationStep(options);
   curveSyncPanels();
   curveSyncSeriesOptions();
@@ -12943,14 +13235,6 @@ function curveTogglePanel(name) {
   for (const key of Object.keys(state.curvePanels)) state.curvePanels[key] = false;
   state.curvePanels[name] = open;
   curveSyncPanels();
-}
-
-function curveToggleNudge() {
-  state.curveNudgeOpen = !state.curveNudgeOpen;
-  $('curve-nudge').hidden = !state.curveNudgeOpen
-    || curveOptions().kind === 'earthshine';
-  $('curve-nudge-toggle').setAttribute('aria-expanded',
-    String(state.curveNudgeOpen));
 }
 
 async function refreshCurve() {
@@ -13037,7 +13321,7 @@ function positionCurveWindow(reset) {
     const maxWidth = Math.min(1280, Math.max(300, box.viewportWidth - 16));
     const maxHeight = Math.min(900, Math.max(260, box.viewportHeight - 16));
     const width = Math.round(skyClamp(box.viewportWidth * 0.74,
-      Math.min(720, maxWidth), maxWidth));
+      Math.min(900, maxWidth), maxWidth));
     const height = Math.round(skyClamp(box.viewportHeight * 0.78,
       Math.min(620, maxHeight), maxHeight));
     state.curveWindow = {
@@ -13074,7 +13358,7 @@ function closeCurve() {
   state.curveDrag = null;
   state.curveHoverKey = null;
   $('curve-backdrop').hidden = true;
-  $('curve-open').focus();
+  ($('workspace-features-toggle') || $('curve-open')).focus();
 }
 
 function curveCanvasPoint(event) {
@@ -13599,13 +13883,11 @@ function curveResetAll() {
   state.curveCustomTexts = [];
   state.curveTitles = { header: null, x: null, y: null, top: null, right: null };
   state.curvePanels = { style: false, limits: false, animation: false };
-  state.curveNudgeOpen = false;
   state.curveWhite = false;
   $('curve-heading').textContent = '曲线图';
   $('curve-lock-axes').checked = true;
   $('curve-show-current').checked = true;
   $('curve-show-ratio').checked = false;
-  $('curve-nudge-toggle').setAttribute('aria-expanded', 'false');
   curveResetFormat();          // also stops the animation and paints once
   curveResetView();            // and puts the axes back to auto-fit
   syncCurveControls();
@@ -13737,17 +14019,23 @@ function syncExperimentMarkOptions() {
       $('experiment-lat').value = mark.lat.toFixed(4);
     }
   }
-  syncCalculatorMarkOptions();
 }
 
-/** The same anchors in the calculator, read-only.
- *
- * The calculator's latitude/longitude are the *observer's*, while a manual
- * mark is a point on the Moon.  Writing the mark's numbers into the observer
- * fields was the bug that made the same instant disagree with the main page;
- * this menu now shows the mark's selenographic coordinates beside the picker
- * and never touches the observation point.
- */
+function landformMark() {
+  const id = $('calc-mark').value;
+  return state.manualMarks.find(mark => String(mark.id) === id);
+}
+
+function syncLandformMark() {
+  const mark = landformMark();
+  const readout = $('calc-mark-coord');
+  readout.hidden = !mark;
+  readout.textContent = mark ? coordText(mark.lon, mark.lat) : '';
+  $('calc-mark-diameter-label').hidden = !mark;
+  if (!mark) $('calc-mark-diameter').value = '';
+}
+
+/** Copy the available lunar coordinates into the observing-window picker. */
 function syncCalculatorMarkOptions() {
   const select = $('calc-mark');
   if (!select) return;
@@ -13767,17 +14055,7 @@ function syncCalculatorMarkOptions() {
   }
   const keep = state.manualMarks.some((mark) => String(mark.id) === previous);
   select.value = keep ? previous : '';
-  const readout = $('calc-mark-coord');
-  if (!readout) return;
-  if (keep) {
-    const mark = state.manualMarks.find((item) => String(item.id) === previous);
-    readout.hidden = !mark;
-    readout.textContent = mark
-      ? `月面点 ${coordText(mark.lon, mark.lat)}` : '';
-  } else {
-    readout.hidden = true;
-    readout.textContent = '';
-  }
+  syncLandformMark();
 }
 
 /** The chart's automatic ranges: the sampled span, the altitude the data
@@ -13934,8 +14212,7 @@ function syncExperimentTimeToMain() {
     return;
   }
   const offset = Number($('tz').value) || 0;
-  $('when').value = new Date(stamp + offset * 3600000)
-    .toISOString().slice(0, 16);
+  writeWhenField(new Date(stamp + offset * 3600000).toISOString().slice(0, 16));
   state.timeMode = 'manual';
   autoRefresh();
   setStatus(`主界面时间已同步为 ${experimentLocalText(row)}（选中行）`);
@@ -14312,10 +14589,11 @@ function autoRefreshExperiment() {
 
 /** Switch the window between its tabs. */
 function setExperimentTab(tab) {
-  const next = ['sun', 'calc', 'birthday', 'naked'].includes(tab) ? tab : 'sun';
+  const tabs = ['sun', 'birthday', 'naked'];
+  const next = tabs.includes(tab) ? tab : 'sun';
   state.experimentTab = next;
   state.nakedEyeOpen = next === 'naked';
-  for (const name of ['sun', 'calc', 'birthday', 'naked']) {
+  for (const name of tabs) {
     const button = $('experiment-tab-' + name);
     if (!button) continue;
     const on = name === next;
@@ -14323,17 +14601,14 @@ function setExperimentTab(tab) {
     button.setAttribute('aria-pressed', String(on));
     button.classList.toggle('active', on);
   }
-  for (const name of ['sun', 'calc', 'birthday', 'naked']) {
+  for (const name of tabs) {
     const pane = $('experiment-pane-' + name);
     if (pane) pane.hidden = name !== next;
   }
   if ($('experiment-reset-view')) $('experiment-reset-view').hidden = next !== 'sun';
-  if ($('experiment-badge')) {
-    $('experiment-badge').textContent = next === 'sun' ? '月面点'
-      : next === 'calc' ? '计算器'
-        : next === 'birthday' ? '生日月亮' : '裸眼3D';
+  if (window.__MOON_WORKSPACE__) {
+    $('experiment-heading').textContent = $('experiment-tab-' + next).textContent;
   }
-  if (next === 'calc') initCalculatorFields();
   if (next === 'birthday') {
     resizeExperimentForBirthday();
     initBirthdayPane();
@@ -14342,10 +14617,33 @@ function setExperimentTab(tab) {
   if (next === 'sun') autoRefreshExperiment();
 }
 
+async function applyLabLight() {
+  if (state.renderAbort) {
+    setStatus('模拟正在渲染，请稍候');
+    return;
+  }
+  const enabled = $('lab-light-on').checked;
+  const altitude = num('lab-light-altitude');
+  if (enabled && (altitude === null || altitude < -90 || altitude > 90)) {
+    setStatus('光照高度应在 −90–90° 之间', 'error');
+    return;
+  }
+  const centre = state.selection;
+  if (!centre) {
+    setStatus('先在月面上选择一块区域', 'error');
+    return;
+  }
+  state.manualSun = enabled ? {lon: centre.lon, lat: centre.lat,
+    direction: $('lab-light-direction').value, altitude_deg: altitude} : null;
+  $('lab-light-reference').textContent = enabled ? coordText(centre.lon, centre.lat) : '实际太阳';
+  setResultTab('raw');
+  await renderOutput();
+}
+
 /** The birthday tab's date, in the page's local wall clock. */
 const BIRTHDAY_INFO_ROWS = [
   ['mi-phase-name', '月相', 'Phase'],
-  ['mi-illum', '照亮比例', 'Illumination'],
+  ['mi-illum', '照明率', 'Illumination'],
   ['mi-phase', '相位角', 'Phase angle'],
   ['mi-age', '月龄', 'Age'],
   ['mi-lib', '天平动', 'Libration'],
@@ -14359,9 +14657,9 @@ const BIRTHDAY_INFO_ROWS = [
   ['mi-az', '方位角', 'Azimuth'],
   ['mi-ra', '赤经', 'Right ascension'],
   ['mi-dec', '赤纬', 'Declination'],
-  ['mi-elong', '与太阳距角', 'Elongation'],
+  ['mi-elong', '与日距角', 'Elongation'],
   ['mi-sunalt', '太阳高度', 'Sun altitude'],
-  ['mi-earth', '地照', 'Earthshine'],
+  ['mi-earth', '地照亮度', 'Earthshine'],
   ['mi-vel', '速度', 'Velocity'],
   ['mi-light', '光行时', 'Light time'],
   ['mi-rise', '月出', 'Moonrise'],
@@ -14646,8 +14944,6 @@ async function refreshExperiment() {
         (row) => row.when_utc === selectedWhen) || null
       : null;
     $('experiment-empty').hidden = true;
-    $('experiment-badge').textContent =
-      `${Number(payload.moon_lon).toFixed(2)}°, ${Number(payload.moon_lat).toFixed(2)}°`;
     renderExperimentTable(payload);
     drawExperiment();
     syncExperimentRangeInputs();
@@ -14767,7 +15063,10 @@ function experimentWindowPointerUp() {
   state.experimentWindowDrag = null;
 }
 
-function openExperiment() {
+let experimentTrigger = null;
+
+function openExperiment(tab = state.experimentTab || 'sun', trigger = null) {
+  experimentTrigger = trigger;
   state.experimentOpen = true;
   if (!$('experiment-start').value || !$('experiment-end').value) {
     experimentSetFromMain();
@@ -14775,7 +15074,7 @@ function openExperiment() {
   syncExperimentMarkOptions();
   $('experiment-backdrop').hidden = false;
   positionExperimentWindow(false);
-  setExperimentTab(state.experimentTab || 'sun');
+  setExperimentTab(tab);
   if ($('experiment-empty')) {
     $('experiment-empty').hidden = false;
     if (!$('experiment-empty').textContent.trim()) {
@@ -14797,7 +15096,8 @@ function closeExperiment() {
   }
   state.experimentWindowDrag = null;
   $('experiment-backdrop').hidden = true;
-  $('experiment-open').focus();
+  ($('workspace-features-toggle') || experimentTrigger || $('experiment-open')).focus();
+  experimentTrigger = null;
 }
 
 
@@ -14909,76 +15209,116 @@ function setCalculatorColumnWidth(key, width) {
   return next;
 }
 
-function applyCalculatorSplit(percent) {
-  const value = clamp(Number(percent) || 27, 18, 72);
-  state.calculatorSplit = value;
-  const body = $('calc-body');
-  if (body && body.style && body.style.setProperty) {
-    body.style.setProperty('--calc-left', `${value}%`);
-  }
-}
-
-function calculatorSplitStart(event) {
-  const body = $('calc-body');
-  if (!body) return;
-  if (event.preventDefault) event.preventDefault();
-  state.calculatorSplitDrag = {
-    startX: event.clientX || 0,
-    startPercent: state.calculatorSplit,
-    width: Math.max(200, body.clientWidth || 800),
-  };
-  if (body.classList) body.classList.add('splitting');
-}
-
-function calculatorSplitMove(event) {
-  const drag = state.calculatorSplitDrag;
-  if (!drag) return;
-  const dx = (event.clientX || 0) - drag.startX;
-  applyCalculatorSplit(drag.startPercent + dx / drag.width * 100);
-  if (event.preventDefault) event.preventDefault();
-}
-
-function calculatorSplitEnd() {
-  state.calculatorSplitDrag = null;
-  const body = $('calc-body');
-  if (body && body.classList) body.classList.remove('splitting');
-}
-
-/** The first visit seeds the calculator from the main page; later visits keep
- *  whatever the reader typed into the calculator's own fields. */
 function initCalculatorFields() {
-  if (!state.calculatorInitialized) {
-    const main = $('when').value || wallClockNow();
-    $('calc-when').value = main.slice(0, 16);
-    $('calc-lat').value = $('lat').value || '30';
-    $('calc-lon').value = $('lon').value || '120';
-    state.calculatorInitialized = true;
-  }
   syncCalculatorControls();
   syncCalculatorMarkOptions();
-  applyCalculatorSplit(state.calculatorSplit);
   initCalculatorColumns();
 }
 
-function calculatorWhenPayload() {
-  const local = $('calc-when').value;
-  const offset = Number($('tz').value) || 0;
-  let at = null;
-  if (local) {
-    const typed = local.length === 16 ? local + ':00' : local;
-    const parsed = Date.parse(typed + 'Z');
-    if (Number.isFinite(parsed)) {
-      at = new Date(parsed - offset * 3600 * 1000).toISOString().slice(0, 19);
+function setCalculatorOpen(open) {
+  $('calculator-backdrop').hidden = !open;
+  $('calculator-open').setAttribute('aria-expanded', String(open));
+  if (open) {
+    initCalculatorFields();
+    if ($('calc-landform').open) initLandformWindow();
+    $('calculator-close').focus();
+  } else {
+    ($('workspace-features-toggle') || $('calculator-open')).focus();
+  }
+}
+
+function initLandformWindow() {
+  const start = $('calc-landform-start');
+  const end = $('calc-landform-end');
+  if (!start.value || !end.value) {
+    const stamp = Date.parse(($('when').value || '') + 'Z');
+    if (Number.isFinite(stamp)) {
+      start.value = new Date(stamp).toISOString().slice(0, 16);
+      end.value = new Date(stamp + 35 * 86400000).toISOString().slice(0, 16);
     }
   }
-  return {
-    at,
-    tz_offset_hours: offset,
-    observer: {
-      lat: Number($('calc-lat').value),
-      lon: Number($('calc-lon').value),
-    },
-  };
+  if (!$('calc-landform-name').value && state.selectedFeature && !landformMark()) {
+    $('calc-landform-name').value = state.selectedFeature.label || state.selectedFeature.en;
+  }
+  loadFeatureIndex();
+}
+
+async function fillLandformWindowOptions() {
+  await loadFeatureIndex();
+  const input = $('calc-landform-name');
+  const list = $('calc-landform-options');
+  list.innerHTML = '';
+  for (const feature of matchFeatures(input.value).filter(item => item.km > 0)) {
+    const option = document.createElement('option');
+    option.value = feature.label;
+    option.label = `${feature.km} km`;
+    list.appendChild(option);
+  }
+}
+
+async function calculateLandformWindow() {
+  const input = $('calc-landform-name');
+  const status = $('calc-landform-summary');
+  const button = $('calc-landform-run');
+  const resultWrap = $('calc-landform-results');
+  const table = $('calc-landform-rows');
+  button.disabled = true;
+  table.innerHTML = '';
+  resultWrap.hidden = true;
+  status.textContent = '计算中…';
+  try {
+    const start = localToUtc($('calc-landform-start').value);
+    const end = localToUtc($('calc-landform-end').value);
+    if (!start || !end || start >= end) throw new Error('请填写有效的起止时间');
+    const query = {target: 'landform_window', start, end};
+    const mark = landformMark();
+    let label;
+    let targetText;
+    if (mark) {
+      const diameter = num('calc-mark-diameter');
+      if ($('calc-mark-diameter').validity?.badInput
+          || (diameter !== null && (!Number.isFinite(diameter) || diameter <= 0))) {
+        throw new Error('标注点直径须为正数');
+      }
+      query.point = {lon: mark.lon, lat: mark.lat};
+      if (diameter !== null) query.point.diameter_km = diameter;
+      label = mark.text;
+      targetText = coordText(mark.lon, mark.lat) + (diameter === null ? '' : ` · ${diameter} km`);
+    } else {
+      const features = await loadFeatureIndex();
+      const name = foldSearch(input.value);
+      const feature = state.featureByLabel?.get(input.value)
+        || features?.find(item => name && [item.zh, item.en].some(value => foldSearch(value) === name));
+      if (!feature || !(feature.km > 0)) throw new Error('请选择有直径的地貌或手动标注点');
+      query.feature = feature.en;
+      label = feature.zh || feature.en;
+      targetText = `${feature.km} km`;
+    }
+    const when = whenPayload();
+    const result = await post('/api/calculator', {when, query});
+    const offset = Number(when.tz_offset_hours) || 0;
+    const [low, high] = result.solar_altitudes_deg;
+    for (const item of result.items) {
+      const tr = document.createElement('tr');
+      for (const value of [calculatorLocalText(item.start_utc, offset), calculatorLocalText(item.end_utc, offset),
+        item.direction === 'rise' ? '日出' : '日落', `${item.solar_altitude_deg.toFixed(1)}°`,
+        `${item.altitude_deg.toFixed(1)}°`]) {
+        const td = document.createElement('td');
+        td.textContent = value;
+        tr.appendChild(td);
+      }
+      tr.title = '高度为窗口中点的值；双击同步到该时刻';
+      tr.addEventListener('dblclick', () => setMainTimeFromEventRow({...item, label}));
+      table.appendChild(tr);
+    }
+    resultWrap.hidden = !result.items.length;
+    const count = result.items.length ? `${result.items.length} 个窗口` : '没有可见窗口';
+    status.textContent = `${targetText} · 太阳高度 ${low}–${high}° · ${count}`;
+  } catch (error) {
+    status.textContent = String(error.message || error);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function setCalculatorSummary(text) {
@@ -14992,15 +15332,21 @@ function syncCalculatorControls() {
   const target = $('calc-target');
   const mode = $('calc-mode');
   if (!scope || !target || !mode) return;
-  const directional = scope.value === 'previous' || scope.value === 'next';
+  const samePhase = target.value === 'phase_altitude';
+  const directionalScopes = ['previous', 'next'];
+  for (const option of scope.options) {
+    option.disabled = samePhase && directionalScopes.includes(option.value);
+  }
+  if (samePhase && directionalScopes.includes(scope.value)) scope.value = 'future';
+  const directional = directionalScopes.includes(scope.value);
   const spanValue = $('calc-span-value');
   const spanUnit = $('calc-span-unit');
   if (spanValue) spanValue.disabled = directional;
   if (spanUnit) spanUnit.disabled = directional;
 
-  const allowed = target.value === 'altitude'
+  const allowed = target.value === 'altitude' || samePhase
     ? (directional ? ['highest'] : ['highest', 'lowest'])
-    : target.value === 'libration'
+    : ['libration', 'phase_libration'].includes(target.value)
       ? ['similar']
       : ['same'];
   for (const option of mode.options) {
@@ -15019,6 +15365,7 @@ function syncCalculatorControls() {
   if ($('calc-error-unit')) {
     $('calc-error-unit').textContent = CALC_ERROR_UNITS[target.value] || '°';
   }
+  $('calc-phase-label').hidden = target.value !== 'phase_libration';
 
   if (spanUnit) {
     const maximum = spanUnit.value === 'week' ? 52
@@ -15032,94 +15379,17 @@ function syncCalculatorControls() {
   }
 }
 
-/** Paint the calculator's own phase thumbnail. */
-function drawCalculatorPhase(geometry) {
-  const canvas = $('calc-phase-canvas');
-  if (!canvas) return;
-  const size = 72;
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(size * dpr);
-  canvas.height = Math.round(size * dpr);
-  canvas.style.width = size + 'px';
-  canvas.style.height = size + 'px';
-  const ctx = canvas.getContext('2d');
-  paintPhase(ctx, canvas, geometry);
-  if (!geometry) return;
-  const report = geometry.report || {};
-  const phase = (report.state || {}).phase || {};
-  if ($('calc-phase-name')) $('calc-phase-name').textContent = phase.label || '月相';
-  if ($('calc-phase-age')) {
-    $('calc-phase-age').textContent = `月龄 ${fmt(phase.age_days, 2)} d`;
-  }
-  const lunar = geometry.lunar;
-  const lunarName = lunar
-    ? (lunar.label_zh || lunarDayName(lunar.day) || '—')
-    : (lunarDayNumber(phase.age_days) === null
-      ? '—' : lunarDayName(lunarDayNumber(phase.age_days)));
-  if ($('calc-phase-lunar')) $('calc-phase-lunar').textContent = `农历 ${lunarName}`;
-}
-
-function syncCalculatorFromMain() {
-  const value = $('when').value;
-  if (!value) {
-    setCalculatorSummary('主界面时间还是空的');
-    return;
-  }
-  $('calc-when').value = value.slice(0, 16);
-}
-
-function syncCalculatorTimeToMain() {
-  const row = state.calculatorSelected;
-  if (!row) {
-    setCalculatorSummary('先在结果表里选中一行');
-    return;
-  }
+function syncCalculatorTimeToMain(row) {
   const stamp = Date.parse(row.when_utc);
   if (!Number.isFinite(stamp)) {
     setCalculatorSummary('这一行没有可用的时间');
     return;
   }
   const offset = Number($('tz').value) || 0;
-  $('when').value = new Date(stamp + offset * 3600 * 1000)
-    .toISOString().slice(0, 16);
+  writeWhenField(new Date(stamp + offset * 3600 * 1000).toISOString().slice(0, 16));
   state.timeMode = 'manual';
   autoRefresh();
   setStatus(`主界面时间已同步为 ${calculatorLocalText(row.when_utc, offset)}（选中行）`);
-}
-
-async function calculateCalculatorInfo() {
-  const when = calculatorWhenPayload();
-  if (!when.at) {
-    setCalculatorSummary('观测时间无效');
-    return;
-  }
-  const lat = Number($('calc-lat').value);
-  const lon = Number($('calc-lon').value);
-  if (!Number.isFinite(lat) || !Number.isFinite(lon)
-      || lat < -90 || lat > 90) {
-    setCalculatorSummary('经纬度无效');
-    return;
-  }
-  const button = $('calc-info-run');
-  const seq = ++state.calculatorInfoSeq;
-  if (button) { button.disabled = true; button.textContent = '计算中…'; }
-  setCalculatorSummary('—');
-  try {
-    const payload = await post('/api/moon-report', { when });
-    if (seq !== state.calculatorInfoSeq) return;
-    state.calculatorInfo = payload.geometry;
-    fillMoonInfo(payload.geometry, 'calc-');
-    drawCalculatorPhase(payload.geometry);
-  } catch (error) {
-    if (seq === state.calculatorInfoSeq) {
-      setCalculatorSummary('计算失败：' + String(error.message || error));
-    }
-  } finally {
-    if (seq === state.calculatorInfoSeq && button) {
-      button.disabled = false;
-      button.textContent = '计算';
-    }
-  }
 }
 
 function calculatorLocalText(iso, offset) {
@@ -15134,8 +15404,6 @@ function renderCalculatorRows(result) {
   if (!body) return;
   body.innerHTML = '';
   const items = (result && result.items) || [];
-  state.calculatorSelected = null;
-  if ($('calc-to-main')) $('calc-to-main').disabled = true;
   const target = result && result.query ? result.query.target : '';
   const showColong = target === 'shadow' || target === 'altitude';
   const colongHead = $('calc-colong-head');
@@ -15164,20 +15432,23 @@ function renderCalculatorRows(result) {
       tr.appendChild(td);
     }
     tr.addEventListener('click', () => {
-      state.calculatorSelected = item;
       for (const child of body.children) {
         child.classList.toggle('selected', child === tr);
       }
-      if ($('calc-to-main')) $('calc-to-main').disabled = false;
     });
+    tr.title = '双击设置主界面观测时间';
+    tr.addEventListener('dblclick', () => syncCalculatorTimeToMain(item));
     body.appendChild(tr);
   }
   if (!items.length) {
     setCalculatorSummary(result && result.fallback
-      ? '时间段外没有可见事件' : '—');
+      ? '时间段外没有可见事件' : '时间段内没有符合条件的时刻');
     return;
   }
   const bits = [`${items.length} 条`];
+  if (Number.isFinite(result?.query?.phase_deg)) {
+    bits.push(`月相 ${result.query.phase_deg.toFixed(2)}°`);
+  }
   if (result && result.fallback) bits.push('时间段外下一次可见');
   if (result && result.truncated) bits.push('已截断');
   setCalculatorSummary(bits.join(' · '));
@@ -15185,22 +15456,17 @@ function renderCalculatorRows(result) {
 
 async function calculateCalculatorQuery() {
   syncCalculatorControls();
-  const when = calculatorWhenPayload();
+  const when = { ...whenPayload(), viewpoint: 'earth' };
   if (!when.at) {
     setCalculatorSummary('观测时间无效');
     return;
   }
-  const lat = Number($('calc-lat').value);
-  const lon = Number($('calc-lon').value);
+  const { lat, lon } = when.observer;
   if (!Number.isFinite(lat) || !Number.isFinite(lon)
       || lat < -90 || lat > 90) {
     setCalculatorSummary('经纬度无效');
     return;
   }
-  // The left readout is the reference the query is built from.  Refresh it
-  // from the same observation fields so the age shown there and the age used
-  // by the search can never be an old instant.
-  await calculateCalculatorInfo();
   const mode = $('calc-mode').value;
   const error = mode === 'similar' ? Number($('calc-error').value) : null;
   if (mode === 'similar' && !(error > 0)) {
@@ -15220,6 +15486,14 @@ async function calculateCalculatorQuery() {
     span_unit: $('calc-span-unit').value,
     error,
   };
+  if (query.target === 'phase_libration') {
+    const phase = $('calc-phase');
+    query.phase_deg = Number(phase.value);
+    if (!phase.value || !(query.phase_deg >= 0 && query.phase_deg <= 360)) {
+      setCalculatorSummary('月相角度应在 0–360° 之间');
+      return;
+    }
+  }
   const button = $('calc-info-run');
   const seq = ++state.calculatorQuerySeq;
   if (button) { button.disabled = true; button.textContent = '计算中…'; }
@@ -15359,8 +15633,6 @@ async function refreshNakedEyeInfo() {
     }
     const delta = $('naked-eye-delta');
     if (delta) delta.textContent = '—';
-    const badge = $('experiment-badge');
-    if (badge && state.experimentTab === 'naked') badge.textContent = '裸眼3D';
     return null;
   }
   const base = whenPayload();
@@ -15404,8 +15676,6 @@ async function refreshNakedEyeInfo() {
     }
     const delta = $('naked-eye-delta');
     if (delta) delta.textContent = '—';
-    const badge = $('experiment-badge');
-    if (badge && state.experimentTab === 'naked') badge.textContent = '裸眼3D';
     setNakedEyeStatus('信息读取失败：' + String(error.message || error));
     return null;
   }
@@ -15431,10 +15701,6 @@ function updateNakedEyeDelta(info) {
   node.textContent = `天平动差 Δ经 ${signed(dlon, 2)}°`
     + ` · Δ纬 ${signed(dlat, 2)}°`
     + ` · 时间差 ${signed(hours, 2)} h`;
-  const badge = $('experiment-badge');
-  if (badge && state.experimentTab === 'naked') {
-    badge.textContent = `Δ ${signed(hours, 2)} h · 裸眼3D`;
-  }
 }
 
 /** The physical scale the two frames are asked for. */
@@ -15715,7 +15981,7 @@ async function generateNakedEye() {
       dataUrls.push(response.image_raw || response.image);
     }
     setNakedEyeStatus('正在拼接…');
-    const loaded = await Promise.all(dataUrls.map(loadImage));
+    const loaded = await Promise.all(dataUrls.map(url => loadImage(url)));
     if (seq !== state.nakedEyeSeq) return;
     state.nakedEyeImages = {
       first: loaded[0],
@@ -16093,10 +16359,11 @@ function skyPointerUp() {
  * picture underneath it.
  */
 /** Ask for the names in one frame; null when the request cannot be served. */
-async function fetchLabels(frame, body) {
+async function fetchLabels(frame, body, signal) {
   try {
-    return await post('/api/annotations', body);
+    return await post('/api/annotations', body, signal);
   } catch (error) {
+    if (signal?.aborted) throw error;
     if (frame === 'disk') {
       setStatus('地貌标注失败：' + String(error.message || error), 'error');
     }
@@ -16262,6 +16529,31 @@ function labelFrameScale(viewName) {
   return Math.max(0.2, Math.min(8, short / 1000));
 }
 
+function terminatorDiameters() {
+  if (!$('label-terminator-priority').checked) return null;
+  const low = num('terminator-min');
+  const high = num('terminator-max');
+  return low !== null && high !== null && low >= 0 && high >= low ? [low, high] : null;
+}
+
+function syncTerminatorTargets() {
+  $('terminator-filter').hidden = !$('label-terminator-priority').checked;
+  const select = $('terminator-targets');
+  const targets = terminatorDiameters() ? state.labels.disk?.terminator_targets || [] : [];
+  const heading = document.createElement('option');
+  heading.value = '';
+  heading.textContent = `推荐地貌（${targets.length}）`;
+  select.innerHTML = '';
+  select.appendChild(heading);
+  for (const [index, feature] of targets.entries()) {
+    const option = document.createElement('option');
+    option.value = String(index);
+    option.textContent = `${feature.zh || feature.en} · ${feature.km} km · ${feature.solar_altitude_deg.toFixed(1)}°`;
+    select.appendChild(option);
+  }
+  select.disabled = !targets.length;
+}
+
 function labelRequestBase(viewName) {
   const density = densitySettings();
   const overlap = $('label-overlap');
@@ -16283,6 +16575,7 @@ function labelRequestBase(viewName) {
       || (viewName === 'disk' ? viewFocusPayload() : null),
     related: relatedNameFor(viewName || 'disk'),
     lunar100: lunar100Wanted(),
+    terminator_diameters: terminatorDiameters(),
     region: regionWanted(),
     obstacles,
   };
@@ -16312,7 +16605,7 @@ function labelLockOn() {
  */
 function labelLayoutKey(viewName) {
   const frame = viewName === 'disk'
-    ? `${DISK.width}|${JSON.stringify(state.diskWhen)}`
+    ? `${DISK.width}|${JSON.stringify(state.diskWhen)}|${JSON.stringify(state.diskRenderRequest?.manual_sun)}`
     : `${state.renderId}`;
   // ``related`` only adds highlight markers; it never changes the layout, so
   // it is deliberately absent from the key (and from the lock's view of it).
@@ -16428,7 +16721,7 @@ function lockedDiskPlan(when, width) {
  * the same absolute font, marker floor and rim threshold as the 1000 px
  * preview and come out looking like a different, much busier map.
  */
-async function diskLabelsAt(width, when) {
+async function diskLabelsAt(width, when, signal, manualSun = state.diskRenderRequest?.manual_sun) {
   const scale = width / Math.max(1, DISK.width);
   const base = labelRequestBase('disk');
   if (scale !== 1) base.focus = focusPayload();
@@ -16436,6 +16729,7 @@ async function diskLabelsAt(width, when) {
     // The instant the frame was rendered for, not whatever the observer fields
     // say now: an export rendered at 09:00 must not carry 08:00's names.
     when: when || state.diskWhen,
+    manual_sun: manualSun,
     frame: 'disk',
     preview: { width },
     ...base,
@@ -16445,7 +16739,7 @@ async function diskLabelsAt(width, when) {
     // The ruler is drawn at the export's own size too, so the box it reserves
     // has to be the exported one; the page's box is in preview pixels.
     obstacles: (base.obstacles || []).map((rect) => rect.map((value) => value * scale)),
-  });
+  }, signal);
 }
 
 /** Re-ask for the names on both frames, and repaint.  Called on every change
@@ -16493,6 +16787,7 @@ async function refreshLabels() {
   if (!state.labelsOn) {
     state.labels.disk = null;
     state.labels.region = null;
+    syncTerminatorTargets();
     labelLockKeys.disk = null;
     labelLockKeys.region = null;
     drawAllLabels();
@@ -16512,6 +16807,7 @@ async function refreshLabels() {
         labelLockKeys.disk = key;
       }
     }
+    syncTerminatorTargets();
     drawViewLabels('disk');
   }
   if (state.rawImage && state.renderId) {
@@ -16604,8 +16900,8 @@ function toggleLabels() {
       const count = plan && plan.items
         ? plan.items.filter((item) => item.labelled).length : 0;
       if (!state.labels.disk) { setStatus('就绪'); return; }
-      setStatus(count > 0 ? '就绪'
-        : '地貌标注：本帧没有符合条件的名字，可以把「密度」往右拉', 'error');
+      if (count > 0) setStatus('就绪');
+      else setStatus('地貌标注：本帧没有符合条件的名字，可以把「密度」往右拉', 'error');
     })
     .catch((error) => setStatus('地貌标注失败：' + String(error.message || error), 'error'));
 }
@@ -16694,6 +16990,10 @@ function wantsPan(event) {
   return event.button === 1 || event.shiftKey;
 }
 
+function diskPanMode() {
+  return $('body-disk').dataset?.pointerMode === 'pan';
+}
+
 /** Start one of the selection edits, or report that the press was not on it.
 
  * Shared by the flat disk and the 3D globe: the pointer has already been
@@ -16701,9 +17001,13 @@ function wantsPan(event) {
  * both.  *allowNew* is false on the globe when the press is empty, because an
  * empty drag there rotates the globe instead of drawing a box.
  */
-function beginSelectionDrag(p, allowNew) {
+function beginSelectionDrag(p, allowNew, touch = false, forceNew = false, control = false) {
   if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
-  const hit = state.selection ? hitTest(p) : null;
+  const hit = state.selection && !forceNew ? hitTest(p, touch, control) : null;
+  if (!hit && state.selectionRotationVisible) {
+    state.selectionRotationVisible = false;
+    drawSelection();
+  }
   if (hit === 'rotate') {
     // Angle from the box centre to the pointer, so the handle tracks it.
     const centre = lonLatToPixel(state.selection.lon, state.selection.lat);
@@ -16712,19 +17016,20 @@ function beginSelectionDrag(p, allowNew) {
       grabAngle: Math.atan2(p.y - centre.y, p.x - centre.x),
     };
   } else if (hit === 'corner') {
-    // Resizing pivots on the corner diagonally opposite the one grabbed, which
-    // is what makes a corner drag feel like a corner drag.
     const box = boxGeometry();
-    const grabbed = screenToBox(box, p.x - box.centre.x, p.y - box.centre.y);
-    const anchor = boxToScreen(
-      box, -Math.sign(grabbed.u) * box.halfW, -Math.sign(grabbed.v) * box.halfH
-    );
+    const boundary = selectionCorrected() && !selectionEllipse() ? correctedBoundarySegments() : null;
+    const corners = flatSelectionCorners(box, boundary).filter(corner => corner.point);
+    const distance = corner => Math.hypot(p.x - corner.point.x, p.y - corner.point.y);
+    const corner = corners.reduce((nearest, next) => distance(next) < distance(nearest) ? next : nearest);
+    const anchor = boxToScreen(box, -corner.u * box.halfW, -corner.v * box.halfH);
     state.dragging = {
-      mode: 'corner',
-      start: { ...state.selection },
-      anchor,
-      rotation: box.rotation,
+      mode: control ? 'centred-corner' : 'corner',
+      start: { ...state.selection }, anchor, rotation: box.rotation,
+      centre: box.centre, grab: p,
     };
+    if (!control && (touch || boundary)) {
+      state.dragging.resizeOffset = { x: p.x - corner.nominal.x, y: p.y - corner.nominal.y };
+    }
   } else if (hit && hit.startsWith('edge')) {
     const box = boxGeometry();
     state.dragging = {
@@ -16733,6 +17038,13 @@ function beginSelectionDrag(p, allowNew) {
       frame: { centre: box.centre, rotation: box.rotation,
                halfW: box.halfW, halfH: box.halfH },
     };
+    if (touch) {
+      const local = screenToBox(box, p.x - box.centre.x, p.y - box.centre.y);
+      const edge = boxToScreen(box,
+        hit === 'edge-l' ? -box.halfW : hit === 'edge-r' ? box.halfW : local.u,
+        hit === 'edge-t' ? -box.halfH : hit === 'edge-b' ? box.halfH : local.v);
+      state.dragging.resizeOffset = { x: p.x - edge.x, y: p.y - edge.y };
+    }
   } else if (hit === 'move') {
     state.dragging = { mode: 'move', origin: p, start: { ...state.selection } };
   } else {
@@ -16742,21 +17054,42 @@ function beginSelectionDrag(p, allowNew) {
     // A fresh box grows outwards from where the drag started; it must not
     // follow the cursor, or the selection slides across the Moon as you draw it.
     state.dragging = { mode: 'new', anchorPx: p };
-    state.selection = {
-      lon: target.lon, lat: target.lat, radiusFraction: 0.01, rotationDeg: 0,
-      aspect: lockActive() ? cameraAspect() : 1,
-    };
   }
   return true;
 }
 
+function captureSelectionDrag(event) {
+  $('body-disk').setPointerCapture(event.pointerId);
+  const drag = state.dragging;
+  drag.press = { x: event.clientX, y: event.clientY };
+  if (event.pointerType === 'touch') {
+    drag.touchBefore = {
+      selection: state.selection && { ...state.selection },
+      rotationVisible: state.selectionRotationVisible,
+    };
+  }
+  event.preventDefault();
+}
+
 $('body-disk').addEventListener('pointerdown', (event) => {
   if (!state.geometry) return;
+  const touch = event.pointerType === 'touch';
+  const touchMode = $('body-disk').dataset?.touchSelection;
+  if (touch && (!event.isPrimary || (!touchMode && !diskPanMode() && !measure.on))) return;
+  const touchNew = touchMode === 'new' && touch;
   // The preview controls and the zoom cluster float over the picture; a press
   // on one of them is a press on a control, not the start of a selection box.
   const target = event.target;
   if (target && target.closest
-      && target.closest('.view-toolbar, .view-3d, .zoom, .disk-bottom-hud, .selection-inputs')) return;
+      && target.closest('.view-toolbar, .view-3d, .zoom, .disk-bottom-hud, .selection-inputs, .measure-chart')) return;
+  if (event.button === 0 && event.shiftKey && (event.ctrlKey || event.metaKey)) {
+    const pixel = state.view3d ? diskPixelPoint(event) : canvasPoint(event);
+    const point = state.view3d ? globeScreenToLonLat(pixel.x, pixel.y)
+      : pixelToLonLat(pixel.x, pixel.y);
+    if (point) setTemporaryMark(point);
+    event.preventDefault();
+    return;
+  }
   // 测量工具 takes the whole left button while it is armed: the press draws or
   // grabs a handle, and Ctrl-drag (the manual-anchor gesture) draws a circle.
   if (measure.on && !state.view3d && measureDown(event)) {
@@ -16766,8 +17099,9 @@ $('body-disk').addEventListener('pointerdown', (event) => {
   }
   if (state.view3d) {
     if (event.button !== 0) return;
+    $('body-disk').focus({preventScroll: true});
     // Shift is always "turn the globe", even before the first box exists.
-    if (event.shiftKey) {
+    if (event.shiftKey || diskPanMode()) {
       state.globeDrag = {
         x: event.clientX, y: event.clientY,
         lon: state.globe3d.lon, lat: state.globe3d.lat,
@@ -16786,14 +17120,12 @@ $('body-disk').addEventListener('pointerdown', (event) => {
     // With no box yet there is nothing to rotate around: an empty drag draws
     // the first one.  Once a box exists, an empty drag turns the globe and Alt
     // starts a new box, as before.
-    const allowNew = !!event.altKey || !state.selection;
-    if (!state.selectionHidden
-        && beginGlobeSelectionDrag(globePoint, allowNew)) {
-      $('body-disk').setPointerCapture(event.pointerId);
-      drawDisk();
-      event.preventDefault();
+    const allowNew = !state.selection || (touch ? touchNew : !!event.altKey);
+    if (!state.selectionHidden && beginGlobeSelectionDrag(globePoint, allowNew, touch, touchNew, event.ctrlKey)) {
+      captureSelectionDrag(event);
       return;
     }
+    if (touch) return;
     state.globeDrag = {
       x: event.clientX, y: event.clientY,
       lon: state.globe3d.lon, lat: state.globe3d.lat,
@@ -16802,13 +17134,19 @@ $('body-disk').addEventListener('pointerdown', (event) => {
     event.preventDefault();
     return;
   }
-  // Ctrl / ⌘ + click drops a manual anchor instead of starting a box.
+  if (!state.selectionHidden && !diskPanMode() && event.button === 0 && event.ctrlKey
+      && hitTest(canvasPoint(event), touch, true) === 'corner'
+      && beginSelectionDrag(canvasPoint(event), false, touch, false, true)) {
+    captureSelectionDrag(event);
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && addManualMark('disk', event)) {
     event.preventDefault();
     return;
   }
-  if (wantsPan(event)) {
+  if (wantsPan(event) || (event.button === 0 && diskPanMode())) {
     state.panning = { x: event.clientX, y: event.clientY };
+    $('body-disk').focus({preventScroll: true});
     $('body-disk').setPointerCapture(event.pointerId);
     $('body-disk').style.cursor = 'grabbing';
     event.preventDefault();
@@ -16817,7 +17155,7 @@ $('body-disk').addEventListener('pointerdown', (event) => {
   // A press on the ruler or on a name is a press on *that*, not the start of a
   // new selection box: the box is drawn anywhere on the disk, so without this
   // the two gestures would be the same gesture.
-  if (overlayDown('disk', event)) {
+  if (!touch && overlayDown('disk', event)) {
     $('body-disk').setPointerCapture(event.pointerId);
     event.preventDefault();
     return;
@@ -16826,13 +17164,14 @@ $('body-disk').addEventListener('pointerdown', (event) => {
   // something the reader cannot see (and must not start a second one).
   if (state.selectionHidden) return;
   const p = canvasPoint(event);
-  if (!beginSelectionDrag(p, true)) return;
-  $('body-disk').setPointerCapture(event.pointerId);
-  drawDisk();
-  event.preventDefault();
+  const allowNew = !touch || touchNew || !state.selection;
+  if (event.button !== 0 || !beginSelectionDrag(p, allowNew, touch, touchNew)) return;
+  $('body-disk').focus({preventScroll: true});
+  captureSelectionDrag(event);
 });
 
 $('body-disk').addEventListener('pointermove', (event) => {
+  if (event.pointerType === 'touch' && !event.isPrimary) return;
   if (state.globeDrag) {
     const drag = state.globeDrag;
     const radius = Math.max(20, globe3dRadius());
@@ -16856,6 +17195,20 @@ $('body-disk').addEventListener('pointermove', (event) => {
     updateCursor(event);
     return;
   }
+  if (!drag.moved) {
+    const threshold = drag.touchBefore ? 10 : 4;
+    if (Math.hypot(event.clientX - drag.press.x, event.clientY - drag.press.y) < threshold) {
+      return;
+    }
+    drag.moved = true;
+    if (drag.mode === 'new' || drag.mode === 'new3d') {
+      state.selectionRotationVisible = false;
+      if (drag.initialSelection) {
+        state.selection = drag.initialSelection;
+        drag.created = true;
+      }
+    }
+  }
   if (state.view3d) {
     moveGlobeSelection(event, drag);
     syncSelectionInputs();
@@ -16864,6 +17217,10 @@ $('body-disk').addEventListener('pointermove', (event) => {
     return;
   }
   const p = canvasPoint(event);
+  if (drag.resizeOffset) {
+    p.x -= drag.resizeOffset.x;
+    p.y -= drag.resizeOffset.y;
+  }
   const { cx, cy, radius } = diskGeom();
   const start = drag.start;
 
@@ -16891,6 +17248,7 @@ $('body-disk').addEventListener('pointermove', (event) => {
     const midY = (p.y + drag.anchorPx.y) / 2;
     const mid = centreLonLat(midX, midY);
     if (mid) {
+      drag.created = true;
       state.selection = {
         lon: mid.lon, lat: mid.lat,
         radiusFraction: Math.max(0.004, Math.min(1.4, Math.min(halfW, halfH) / radius)),
@@ -16901,6 +17259,12 @@ $('body-disk').addEventListener('pointermove', (event) => {
   } else if (drag.mode.startsWith('edge')) {
     const next = resizeByEdge(drag, p, radius);
     if (next) state.selection = next;
+  } else if (drag.mode === 'centred-corner') {
+    const dx = drag.grab.x - drag.centre.x;
+    const dy = drag.grab.y - drag.centre.y;
+    const factor = ((p.x - drag.centre.x) * dx + (p.y - drag.centre.y) * dy)
+      / Math.max(1e-6, dx * dx + dy * dy);
+    state.selection = { ...start, radiusFraction: clamp(start.radiusFraction * factor, 0.004, 1.4) };
   } else if (drag.mode === 'corner') {
     // Work in the box's own frame so a rotated box resizes along its own axes.
     // A corner keeps the aspect: it scales the box, it does not reshape it.
@@ -16937,6 +17301,7 @@ $('body-disk').addEventListener('pointermove', (event) => {
 });
 
 function endDrag(event) {
+  if (event.pointerType === 'touch' && !event.isPrimary) return;
   if (state.globeDrag) {
     state.globeDrag = null;
     $('body-disk').style.cursor = '';
@@ -16949,8 +17314,27 @@ function endDrag(event) {
   }
   if (measureUp()) { drawAllLabels(); return; }
   if (overlayUp()) { drawAllLabels(); return; }
-  if (!state.dragging) return;
+  const drag = state.dragging;
+  if (!drag) return;
   state.dragging = null;
+  if (!drag.moved) {
+    if (event.type !== 'pointercancel') {
+      if (drag.mode === 'corner' || drag.corner) state.selectionRotationVisible = true;
+      drawSelection();
+    }
+    return;
+  }
+  if (drag.touchBefore && event.type === 'pointercancel') {
+    state.selection = drag.touchBefore.selection;
+    state.selectionRotationVisible = drag.touchBefore.rotationVisible;
+    syncSelectionInputs();
+    drawDisk();
+    drawMagnifier();
+    return;
+  }
+  if (drag.touchBefore && drag.created) {
+    $('body-disk').dispatchEvent(new Event('touch-selection-created'));
+  }
   syncSelectionInputs();
   drawDisk();
   afterSelectionChange();
@@ -16961,7 +17345,7 @@ $('body-disk').addEventListener('pointercancel', endDrag);
 
 /* 经纬度随鼠标走：单独一条监听，不碰选框、平移和标注的拖拽。 */
 $('body-disk').addEventListener('pointermove', (event) => {
-  if (!state.geometry) return;
+  if (!state.geometry || event.pointerType === 'touch') return;
   updateCoordFromEvent('disk', event);
 });
 $('body-disk').addEventListener('pointerleave', () => clearCoordReadout('disk'));
@@ -17011,43 +17395,82 @@ $('body-disk').addEventListener('dblclick', (event) => {
     event.preventDefault();
     return;
   }
+  const target = event.target;
+  if (target?.closest?.('.measure-chart, .view-toolbar, .zoom, .selection-inputs')) return;
+  const point = overlayPoint('disk', event);
+  const onLabel = point && (manualHitTest('disk', point) || labelHitTest('disk', point));
+  if (!onLabel && state.selection && !state.selectionHidden && !measure.on && !diskPanMode()) {
+    const hit = state.view3d
+      ? globeSelectionHit(diskPixelPoint(event), globeSelectionScreen())
+      : hitTest(canvasPoint(event));
+    if (hit) {
+      state.selection = { ...state.selection, rotationDeg: 0 };
+      state.selectionRotationVisible = false;
+      syncSelectionInputs();
+      drawDisk();
+      drawMagnifier();
+      afterSelectionChange();
+      event.preventDefault();
+      return;
+    }
+  }
   handleLabelDoubleClick('disk', event);
 });
 
 /** *p* is in preview-image pixels; the comparison happens on screen, so the
  *  grab targets stay the same size however far the picture is zoomed. */
-function hitTest(p) {
+function hitTest(p, touch = false, control = false) {
   const box = boxGeometry();
   if (!box) return null;
   const dpr = window.devicePixelRatio || 1;
-  const centre = imageToOverlay(box.centre.x, box.centre.y);
-  const halfW = Math.abs(imageToOverlay(box.halfW, 0).x - imageToOverlay(0, 0).x);
-  const halfH = Math.abs(imageToOverlay(0, box.halfH).y - imageToOverlay(0, 0).y);
-  const here = imageToOverlay(p.x, p.y);
+  const grab = (touch ? 16 : 8) * dpr;
+  const toOverlay = selectionOverlayMap();
+  const here = toOverlay(p);
+  const corrected = selectionCorrected() && !selectionEllipse();
+  const boundary = corrected ? correctedBoundarySegments() : null;
+  const corners = flatSelectionCorners(box, boundary);
+  for (const {point} of corners) {
+    if (!point) continue;
+    const corner = toOverlay(point);
+    if (state.selectionRotationVisible && !control) {
+      const anchor = rotationCornerAnchor(corner, toOverlay(box.centre), dpr);
+      if (Math.hypot(here.x - anchor.x, here.y - anchor.y) <= grab) return 'rotate';
+    }
+    if (Math.hypot(here.x - corner.x, here.y - corner.y) <= grab) {
+      return state.selectionRotationVisible && !control ? 'rotate' : 'corner';
+    }
+  }
+  if (corrected) {
+    if (!boundary) return null;
+    for (const [side, edge] of boundary.edges.entries()) {
+      for (const points of edge) {
+        let a = toOverlay(points[0]);
+        for (let i = 1; i < points.length; i += 1) {
+          const b = toOverlay(points[i]);
+          if (distanceToSegment(here, a, b) <= grab) return SELECTION_EDGES[side];
+          a = b;
+        }
+      }
+    }
+    const geo = pixelToLonLat(p.x, p.y);
+    const ground = geo && selectionGroundBox();
+    if (!ground) return null;
+    const point = moonVector(geo.lon, geo.lat).map(value => value * ground.camera.radiusKm);
+    const x = dot3(point, ground.camera.u), y = dot3(point, ground.camera.v);
+    return x >= ground.x0 && x <= ground.x1 && y >= ground.y0 && y <= ground.y1 ? 'move' : null;
+  }
 
-  const gap = HANDLE_GAP * dpr;
-  const radius = HANDLE_RADIUS * dpr;
-  const topLocal = boxToScreen(box, 0, -box.halfH);
-  const top = imageToOverlay(topLocal.x, topLocal.y);
-  const dxu = top.x - centre.x, dyu = top.y - centre.y;
-  const len = Math.max(1e-6, Math.hypot(dxu, dyu));
-  const hx = top.x + (dxu / len) * gap;
-  const hy = top.y + (dyu / len) * gap;
-  if (Math.hypot(here.x - hx, here.y - hy) <= radius + 6 * dpr) return 'rotate';
-
-  const local = screenToBox(box, here.x - centre.x, here.y - centre.y);
-  const u = local.u, v = local.v;
-  const slack = 8 * dpr;
-  const near = (a, b) => Math.abs(a - b) < 10 * dpr + slack;
-  const insideU = Math.abs(u) <= halfW + slack;
-  const insideV = Math.abs(v) <= halfH + slack;
-  if (near(Math.abs(u), halfW) && near(Math.abs(v), halfH)) return 'corner';
-  // One side at a time: dragging an edge changes that dimension alone, which is
-  // the only way to get a box that is not the shape it started as.
-  if (near(Math.abs(u), halfW) && insideV) return u > 0 ? 'edge-r' : 'edge-l';
-  if (near(Math.abs(v), halfH) && insideU) return v > 0 ? 'edge-b' : 'edge-t';
-  if (Math.abs(u) < halfW && Math.abs(v) < halfH) return 'move';
-  return null;
+  const { u, v } = screenToBox(box, p.x - box.centre.x, p.y - box.centre.y);
+  const scale = Math.abs(imageToOverlay(1, 0).x - imageToOverlay(0, 0).x);
+  const slack = grab / Math.max(1e-6, scale);
+  if (touch && Math.hypot(u, v) < Math.min(box.halfW, box.halfH) * 0.5) return 'move';
+  if (Math.abs(Math.abs(u) - box.halfW) <= slack && Math.abs(v) <= box.halfH + slack) {
+    return u > 0 ? 'edge-r' : 'edge-l';
+  }
+  if (Math.abs(Math.abs(v) - box.halfH) <= slack && Math.abs(u) <= box.halfW + slack) {
+    return v > 0 ? 'edge-b' : 'edge-t';
+  }
+  return Math.abs(u) < box.halfW && Math.abs(v) < box.halfH ? 'move' : null;
 }
 
 /** Resize the box by one edge: that side follows the pointer, the opposite one
@@ -17100,7 +17523,12 @@ function updateCursor(event) {
   // box and on a name as well.  Leaving the selection's move cursor in place
   // over the box made the pointer promise the wrong action.
   if (!state.view3d && (event.ctrlKey || event.metaKey)) {
-    $('body-disk').style.cursor = 'crosshair';
+    $('body-disk').style.cursor = event.ctrlKey && !state.selectionHidden
+      && hitTest(canvasPoint(event), false, true) === 'corner' ? 'nwse-resize' : 'crosshair';
+    return;
+  }
+  if (diskPanMode() || event.shiftKey) {
+    $('body-disk').style.cursor = 'grab';
     return;
   }
   const p = canvasPoint(event);
@@ -17119,7 +17547,9 @@ function updateCursor(event) {
     $('body-disk').style.cursor = 'move';
     return;
   }
-  const hit = state.selection && !state.selectionHidden ? hitTest(p) : null;
+  const hit = state.selection && !state.selectionHidden
+    ? state.view3d ? globeSelectionHit(diskPixelPoint(event), globeSelectionScreen()) : hitTest(p)
+    : null;
   const cursors = {
     rotate: 'grab', corner: 'nwse-resize', move: 'move',
     'edge-l': 'ew-resize', 'edge-r': 'ew-resize',
@@ -17141,8 +17571,10 @@ function setSelectionVisible(visible) {
   state.selectionHidden = !visible;
   const button = $('selection-visible');
   if (button) {
-    button.textContent = state.selectionHidden ? '显示选框' : '隐藏选框';
-    button.setAttribute('aria-pressed', String(state.selectionHidden));
+    const label = state.selectionHidden ? '显示选框' : '隐藏选框';
+    if (!window.__MOON_WORKSPACE__) button.textContent = label;
+    button.setAttribute('aria-label', window.__MOON_WORKSPACE__ ? '显示选框' : label);
+    button.setAttribute('aria-pressed', String(window.__MOON_WORKSPACE__ ? visible : state.selectionHidden));
     button.title = state.selectionHidden
       ? '在全月面上显示选框' : '在月面上隐藏选框，只看画面';
   }
@@ -17254,8 +17686,12 @@ function selectionFromInputs() {
 
 let diskSeq = 0;
 let diskRetry = false;
+let diskRetryTimer = null;
 
-async function refreshDisk() {
+async function refreshDisk(options) {
+  clearTimeout(autoRefresh.timer);
+  clearTimeout(diskRetryTimer);
+  if (state.diskGenerateBusy || state.diskAbort?.signal.aborted) return;
   const seq = ++diskSeq;
   // A newer instant makes the frame being traced stale.  Abort the fetch and
   // let the server's preempt flag stop the march at its next band: without
@@ -17274,61 +17710,94 @@ async function refreshDisk() {
   }
   const controller = new AbortController();
   state.diskAbort = controller;
-  busy('disk-busy', true);
+  syncDiskRenderButton();
   setStatus('渲染月面…', 'busy');
   try {
-    const when = whenPayload();
-    const payload = await post('/api/disk', {
-      when,
-      preempt: true,
+    const request = options?.replay || {
+      when: whenPayload(),
       mirror: state.diskMirror,
-      ...lightPayload(),
+      ...diskLightPayload(),
       ...computePayload(),
       preview: {
         width: previewPixels(),
+        mode: diskPreviewMode(),
         samples: previewSamples(),
-        shadow_steps: 24,
       },
+    };
+    const hdr = diskHdrRequest();
+    const payload = await post('/api/disk', {
+      ...request, preempt: true, ...(hdr ? { hdr } : {}),
     }, controller.signal);
-    if (seq !== diskSeq) return;              // a newer request won
-    state.geometry = payload.geometry;
-    state.diskWhen = when;                    // labels describe *this* preview
-    state.diskImage = await loadImage(payload.image);
-    state.diskExport = null;                  // the cached export is another instant
-    state.downloads.disk = payload.image;
-    updateDownloadLink();
-    // The canvas has to learn the new frame's size *before* anything is drawn
-    // from it: the close-up window works in the frame's pixels, so drawing it
-    // against the previous size showed a patch of Moon beside the one the box
-    // encloses -- until some later redraw put the two back in step.
-    sizeCanvas(DISK, state.diskImage);
-    fitCanvas(views.disk);
-    drawDisk();
-    drawMagnifier();
-    drawPhaseStrip();
-    describeDisk(payload.geometry);
-    updateMeshPlan();
-    updateDiskScale();
-    syncKmPxToDisk();
-    setStatus('就绪');
-    await refreshLabels();
-  } catch (error) {
-    if (error && error.name === 'AbortError') return;
     if (seq !== diskSeq) return;
+    const image = await loadImage(payload.image, controller.signal);
+    checkDiskAbort(controller.signal);
+    if (seq !== diskSeq) return;
+    state.diskHdr = payload.hdr || null;
+    adoptDiskFrame(image, payload.geometry, request, payload.image, image.width, options?.temporaryMark);
+    setStatus('就绪');
+  } catch (error) {
+    if (seq !== diskSeq) return;
+    if (controller.signal.aborted) {
+      setStatus('已终止全月面渲染');
+      return;
+    }
     setStatus(String(error.message || error), 'error');
     // The first request of a session can meet a server that is still coming up
     // (a restart, a browser that opened on a stale tab).  One quiet retry is
     // cheaper than a page that looks broken until someone presses a button.
     if (!state.diskImage && !diskRetry) {
       diskRetry = true;
-      setTimeout(refreshDisk, 2500);
+      diskRetryTimer = setTimeout(refreshDisk, 2500);
     }
+    return;
   } finally {
-    if (seq === diskSeq) {
-      busy('disk-busy', false);
-      if (state.diskAbort === controller) state.diskAbort = null;
+    if (state.diskAbort === controller) {
+      state.diskAbort = null;
+      syncDiskRenderButton();
     }
   }
+  await refreshLabels();
+}
+
+function adoptDiskFrame(image, geometry, request, url, width, temporaryMark) {
+  state.geometry = geometry;
+  state.diskRenderRequest = request;
+  state.diskWhen = request.when;
+  state.diskImage = image;
+  state.diskWidth = width;
+  if (state.temporaryMark && state.temporaryMark !== temporaryMark) setTemporaryMark(null);
+  state.downloads.disk = url;
+  updateDownloadLink();
+  const photo = $('disk-photo');
+  if (photo && width > DISK_CANVAS_LIMIT && image instanceof HTMLElement) {
+    image.id = photo.id;
+    image.alt = '';
+    photo.replaceWith(image);
+  } else if (photo?.hasAttribute?.('src')) {
+    const placeholder = document.createElement('img');
+    placeholder.id = photo.id;
+    placeholder.alt = '';
+    placeholder.hidden = true;
+    photo.replaceWith(placeholder);
+  }
+  fitDiskFrame();
+  drawDisk();
+  drawMagnifier();
+  drawPhaseStrip();
+  describeDisk(geometry);
+  updateMeshPlan();
+  updateDiskScale();
+  syncKmPxToDisk();
+}
+
+function fitDiskFrame() {
+  const image = state.diskImage;
+  if (!image) return;
+  const limit = state.view3d ? 1200 : DISK_CANVAS_LIMIT;
+  const width = Math.min(image.naturalWidth || image.width, limit);
+  const height = Math.min(image.naturalHeight || image.height, limit);
+  if (width !== DISK.width || height !== DISK.height) sizeCanvas(DISK, {width, height});
+  fitCanvas(views.disk);
 }
 
 /** The one line under the full disk: how big the picture is, what a pixel is
@@ -17341,7 +17810,8 @@ async function refreshDisk() {
 function describeDisk(g) {
   fillMoonInfo(g);
   const farSide = g.viewpoint === 'far_side';
-  const px = state.diskImage ? `${state.diskImage.width}×${state.diskImage.height} px` : '—';
+  const width = state.diskWidth || state.diskImage?.width;
+  const px = width ? `${width}×${width} px` : '—';
   const kmPerPx = diskKmPerPixel();
   $('disk-info-size').textContent = `${px}　` +
     (kmPerPx ? `1 px = ${groundScaleText(kmPerPx)}` : '') +
@@ -17357,7 +17827,7 @@ function describeDisk(g) {
 function diskKmPerPixel(width) {
   const g = state.geometry;
   if (!g) return null;
-  const px = width ? Number(width) : (state.diskImage ? state.diskImage.width : DISK.width);
+  const px = width ? Number(width) : (state.diskWidth || state.diskImage?.width || DISK.width);
   // One measurement, in one place: the disk frame is square, so a width *is* a
   // geometry, and the ruler and the footer cannot disagree about the scale.
   return diskKmPerFramePixel(diskGeomFor(px, px));
@@ -17501,10 +17971,12 @@ function applyTerrainFloorToControls() {
       `${LIMITS.active_patch ? '当前选框的补片' : currentDataSourceName()}的分辨率）`;
   }
   syncKmPxPresets();
+  syncResultScale(true);
   if ($('anim-kmpx-preset')) {
     copyPresetOptions('out-kmpx-preset', 'anim-kmpx-preset', true);
     syncCopiedPresets('out-kmpx-preset', 'anim-kmpx-preset');
   }
+  syncMeshPhotoPresets();
   // The 3D pane's "匹配当前数据源" estimate follows the same floor; without
   // this the row kept the previous source's sample count until another edit.
   updateMeshPlan();
@@ -17531,6 +18003,7 @@ function onlineEntryForPatch(name) {
   return online.find((entry) => text.startsWith(String(entry.id).toLowerCase() + '_'))
     || online.find((entry) => text.includes(String(entry.id).toLowerCase()))
     || null;
+  syncResultScale(true);
 }
 
 /** Recompute the floor from the global source and the patch that is in use.
@@ -17742,6 +18215,7 @@ async function applyEphemeris() {
     .find((entry) => entry.id === (select && select.value));
   if (!choice) return;
   ephemerisApplying = true;
+  select.disabled = true;
   setStatus('正在切换星历并重载内核…', 'busy');
   try {
     const payload = await post('/api/ephemeris', {
@@ -17751,8 +18225,10 @@ async function applyEphemeris() {
     setStatus(`星历已切换为 ${payload.label}${payload.file ? ' · ' + payload.file : ''}`);
     autoRefresh();
   } catch (error) {
+    paintEphemeris(state.ephemeris);
     setStatus('星历切换失败：' + String(error.message || error), 'error');
   } finally {
+    select.disabled = false;
     ephemerisApplying = false;
   }
 }
@@ -17979,6 +18455,7 @@ async function choosePyramid(value) {
       pyramid_selected: payload.selected || value,
     };
     renderPyramids(LIMITS.data_sources);
+    syncDiskPreviewModes(payload.disk_preview);
     setStatus(`金字塔已切换为 ${payload.name}，重新渲染…`, 'busy');
     await refreshDisk();
     setStatus(`金字塔：${payload.name}`, 'ok');
@@ -18173,7 +18650,7 @@ function syncKmPxToDisk() {
   const select = $('out-kmpx-preset');
   const input = $('out-kmpx');
   if (!select || !input || select.value !== 'disk') return;
-  const km = diskKmPerPixel(previewPixels());
+  const km = diskKmPerPixel();
   if (!km) return;
   const value = km.toFixed(4);
   if (input.value === value) return;
@@ -18191,7 +18668,12 @@ let kmpxFromPreset = false;
 function updateDiskScale() {
   const el = $('disk-scale');
   if (!el) return;
-  const km = diskKmPerPixel(diskPixels());
+  const width = diskPixels();
+  if (nativeSaveWanted('disk-preset')) $('disk-px').value = String(width);
+  for (const option of $('disk-preset').options) {
+    option.title = Number(option.value) > diskFrameWidth() ? '重新渲染后保存' : '';
+  }
+  const km = diskKmPerPixel(width);
   // The unit and the scale are one span -- "px（0.33 km）" -- so they can never
   // end up on different lines or a row apart.
   if (!km) { el.textContent = 'px'; return; }
@@ -18230,6 +18712,9 @@ function sizeCanvas(canvas, img) {
  * The landform class switches are appended by buildClassToggles(): they are
  * generated from LAND_CLASSES, so listing them here as well would be a second
  * place to keep in step. */
+const EYEPIECE_FIELDS = ['eyepiece-on', 'eyepiece-falloff', 'eyepiece-vignette',
+  'eyepiece-distortion', 'eyepiece-mask'];
+
 const SETTING_FIELDS = [
   'when', 'tz', 'lat', 'lon', 'auto-refresh',
   'mesh-scope', 'mesh-size-mm', 'mesh-base-km', 'mesh-vertical', 'mesh-resolution',
@@ -18237,16 +18722,16 @@ const SETTING_FIELDS = [
   'mesh-moon-size-mm', 'mesh-moon-resolution', 'mesh-blend-light',
   'sel-lon', 'sel-lat', 'sel-rotation', 'sel-locked',
   'manual-train', 'aperture', 'focal-ratio', 'focal-length', 'barlow',
-  'back-focus', 'obstruction',
+  'back-focus', 'obstruction', ...EYEPIECE_FIELDS,
   'sensor-w', 'sensor-h', 'pixel-um', 'sensor-color',
-  'preview-px', 'disk-px', 'disk-preset', 'disk-format', 'disk-annotated', 'disk-earthshine',
+  'preview-px', 'preview-preset', 'preview-samples', 'preview-blur', 'disk-px', 'disk-preset', 'disk-format', 'disk-earthshine',
   'disk-earthshine-gain',
   'photometric-model', 'sun-samples', 'sky-ambient', 'roughness',
   'data-source',
   'earthshine-gain', 'earth-geometric-albedo', 'earth-samples',
   'earthshine-tint',
   'out-px', 'out-preset', 'out-ref', 'out-kmpx', 'out-samples', 'surface-texture',
-  'terrain-denoise', 'parallel',
+  'terrain-denoise', 'parallel', 'shadow-steps',
   'sky-span', 'sky-label-step', 'sky-labels', 'sky-elongation', 'sky-closeup',
   'sky-moon-track', 'sky-sun-track', 'sky-planets', 'sky-phase-frame',
   'sky-save-ref', 'sky-save-px',
@@ -18258,8 +18743,10 @@ const SETTING_FIELDS = [
   'noise-poisson', 'noise-gaussian',
   'annotate', 'label-language', 'label-density', 'label-font',
   'label-shadow', 'label-colour', 'label-lock', 'label-satellites',
+  'label-terminator-priority', 'terminator-min', 'terminator-max',
   'label-crater-suffix', 'label-crater-emphasis',
   'label-mountain-outline', 'label-overlap', 'label-region',
+  'label-outline', 'label-text-follow', 'label-linear-outline', 'label-round-outline',
   'text-color', 'text-stroke', 'text-stroke-width', 'text-bold',
   'marker-stroke', 'marker-stroke-width',
   'outline-color', 'outline-width', 'outline-style',
@@ -18267,16 +18754,17 @@ const SETTING_FIELDS = [
   'mark-libration', 'mark-subsolar', 'mark-nearside',
   'download-annotated', 'download-marks', 'save-format',
   'region-earthshine', 'region-earthshine-gain',
-  'disk-centre-lit',
-  'disk-hdr', 'disk-hdr-stops',
+  'disk-centre-lit', 'disk-background',
+  'disk-hdr', 'disk-hdr-stops', 'eclipse-photo-hdr', 'eclipse-photo-strength',
   'anim-start', 'anim-end', 'anim-step', 'anim-step-custom', 'anim-step-unit',
   'anim-fps',
+  'anim-origin', 'anim-apparent-size', 'anim-save-frames', 'anim-frames-annotated',
   'anim-px', 'anim-ref', 'anim-scope', 'anim-earthshine', 'anim-earthshine-gain',
   'anim-annotated', 'anim-label-lock',
   'anim-samples', 'anim-timestamp', 'anim-timestamp-corner',
   'anim-timestamp-margin',
   'anim-hdr', 'anim-hdr-stops',
-  'out-kmpx-preset', 'out-preset',
+  'out-kmpx-preset',
 ];
 
 /** The columns as the reader has them: the panel widths and the fold.
@@ -18294,30 +18782,31 @@ function layoutSettings() {
   // neither can be read simply records nothing.
   const cssValue = (name) => {
     try {
-      const value = parseFloat(
-        getComputedStyle(document.documentElement).getPropertyValue(name));
+      const size = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+      if (!size.endsWith('px')) return null;
+      const value = parseFloat(size);
       return Number.isFinite(value) ? Math.round(value) : null;
     } catch (error) {
       return null;
     }
   };
-  const measure = (selector) => {
+  const measure = (selector, dimension) => {
     const node = document.querySelector(selector);
     if (!node || typeof node.getBoundingClientRect !== 'function') return null;
     const box = node.getBoundingClientRect();
-    return box && box.width ? Math.round(box.width) : null;
+    return box && box[dimension] ? Math.round(box[dimension]) : null;
   };
-  const pick = (variable, selector) => {
+  const pick = (variable, selector, dimension = 'width') => {
     const value = cssValue(variable);
-    return value === null ? measure(selector) : value;
+    return value === null ? measure(selector, dimension) : value;
   };
   const detail = $('annot-detail');
   const left = document.querySelector('.col-left');
   return {
     left: pick('--w-left', '.col-left'),
-    right: pick('--w-right', '.col-right'),
+    right: window.__MOON_WORKSPACE__ && rightIsHidden() ? rightWidthOpen : pick('--w-right', '.col-right'),
     disk: pick('--disk-w', '.view-disk'),
-    raw: pick('--raw-h', '.view-info'),
+    raw: pick('--raw-h', '.view-info', 'height'),
     left_hidden: !!(left && left.hidden),
     annot_open: detail ? !detail.hidden : true,
   };
@@ -18332,7 +18821,8 @@ function applyLayoutSettings(layout) {
                                  ['disk', '--disk-w'], ['raw', '--raw-h']]) {
     const value = Number(layout[key]);
     if (!Number.isFinite(value) || value <= 0) continue;
-    root.style.setProperty(variable, Math.round(value) + 'px');
+    if (key === 'right' && window.__MOON_WORKSPACE__ && rightIsHidden()) setRightHidden(false, value);
+    else root.style.setProperty(variable, Math.round(value) + 'px');
     if (variable === '--disk-w') diskWidthTouched = true;
     applied += 1;
   }
@@ -18367,6 +18857,9 @@ function collectSettings() {
     && $('label-focus').getAttribute('aria-pressed') === 'true';
   // 视角 is a latch on the full-disk title bar, not a form field.
   values['viewpoint'] = viewpointValue();
+  for (const id of DISK_DISPLAY_TOGGLES) {
+    if ($(id)) values[id] = $(id).getAttribute('aria-pressed') === 'true';
+  }
   // The columns are not form fields, so they travel in their own block.
   values['layout'] = layoutSettings();
   // The selection is more than the three visible centre/rotation fields: its
@@ -18385,21 +18878,28 @@ function collectSettings() {
 
 /** Put a loaded file back into the controls, then rebuild every derived state. */
 function applySettings(values) {
+  if (values['eclipse-photo-hdr'] !== undefined && values['eclipse-photo-strength'] === undefined) {
+    values = { ...values, 'eclipse-photo-strength': '100' };
+  }
   let applied = 0;
+  for (const id of DISK_DISPLAY_TOGGLES) {
+    if (values[id] === undefined || !$(id)) continue;
+    $(id).setAttribute('aria-pressed', String(values[id] === true));
+    applied++;
+  }
   let whenNow = false;
   for (const id of SETTING_FIELDS) {
     if (values[id] === undefined) continue;
     const element = $(id);
     if (!element) continue;
     if (element.type === 'checkbox') element.checked = Boolean(values[id]);
-    else if (id === 'when' && values[id] === 'now') {
-      // Resolve after 时区 has been applied below; resolving here would read
-      // the old zone and put the wrong wall clock in the field.
-      whenNow = true;
-      state.timeMode = 'now';
+    else if (id === 'when') {
+      // Resolve "now" after the saved time zone has been applied.
+      whenNow = values[id] === 'now';
+      state.timeMode = whenNow ? 'now' : 'manual';
+      if (!whenNow) writeWhenField(values[id]);
     } else {
       element.value = values[id];
-      if (id === 'when') state.timeMode = 'manual';
     }
     applied++;
     // Range inputs drive their <output> spans from an input listener; a value
@@ -18407,7 +18907,7 @@ function applySettings(values) {
     if (element.type === 'range') element.dispatchEvent(new Event('input'));
   }
   if (whenNow) {
-    $('when').value = wallClockNow();
+    writeWhenField(wallClockNow());
   }
   // A negative latitude/longitude is a southern/western site, and the caption
   // beside the field has to follow the stored number too.
@@ -18432,6 +18932,7 @@ function applySettings(values) {
   // the page happened to have selected.
   selectionFromInputs();
   if (values['selection'] && typeof values['selection'] === 'object') {
+    state.selectionRotationVisible = false;
     const saved = values['selection'];
     const lon = Number(saved.lon);
     const lat = Number(saved.lat);
@@ -18487,6 +18988,7 @@ function applySettings(values) {
   // switch has to follow the format it was loaded with.  The zone may also be
   // stored as a plain "8", which is shown with its sign again.
   updateDiskHdrControls();
+  updateDiskEclipseControls();
   // The animation pane has two mutual exclusions of its own (后期处理 / 地貌
   // against HDR), and a stored file can tick both sides at once.
   updateAnimProcess();
@@ -18508,13 +19010,16 @@ function applySettings(values) {
 
   // The annotation toggle is a latch, not a value: mirror it and re-ask.
   const wanted = $('annotate').getAttribute('aria-pressed') === 'true';
-  const shouldLabel = values['annotate'] === true || values['annotate'] === 'true';
+  const shouldLabel = values.annotate === undefined ? wanted
+    : values.annotate === true || values.annotate === 'true';
   if (wanted !== shouldLabel) {
     state.labelsOn = !shouldLabel;      // toggleLabels flips it back
     toggleLabels();
   } else {
     refreshLabels();
   }
+  paintTrainTabs();
+  syncResultScale(true);
   return applied;
 }
 
@@ -18696,33 +19201,61 @@ async function loadSettings() {
  * fill it.  Sizing the canvas directly instead left the wrapper with no size of
  * its own, and an absolutely positioned child of a zero-size box collapses --
  * which is why the Moon kept escaping its frame. */
-function fitCanvas(view) {
+function fitCanvas(view, recenter = false) {
   const { body, canvas, stage } = view;
   const target = stage || canvas;
   if (!canvas.width || !body || !target) return;
   const rect = body.getBoundingClientRect();
+  if (view.availableFrame && rect.width > 0 && rect.height > 0 && state.diskImage
+      && (recenter || !view.framing)) {
+    // Preserve the chosen region through renders and resizes. Measuring the
+    // floating previews again is an explicit recenter action.
+    const frame = view.availableFrame(rect);
+    view.framing = {
+      x: (frame.left - rect.left) / rect.width, y: (frame.top - rect.top) / rect.height,
+      width: frame.width / rect.width, height: frame.height / rect.height,
+    };
+  }
+  const framing = view.framing;
+  const frameW = rect.width * (framing?.width ?? 1);
+  const frameH = rect.height * (framing?.height ?? 1);
   const pad = 8;
-  const availableW = Math.max(1, rect.width - pad);
-  const availableH = Math.max(1, rect.height - pad);
-  const scale = Math.min(availableW / canvas.width, availableH / canvas.height);
+  const availableW = Math.max(1, frameW - pad);
+  const availableH = Math.max(1, frameH - pad);
+  const angularScale = view.name === 'disk' ? diskAngularScale() : 1;
+  const scale = Math.min(availableW / canvas.width, availableH / canvas.height) * angularScale;
+
   const w = Math.max(1, Math.round(canvas.width * scale));
   const h = Math.max(1, Math.round(canvas.height * scale));
   view.fitW = w;
   view.fitH = h;
   target.style.width = w + 'px';
   target.style.height = h + 'px';
-  target.style.left = Math.round((rect.width - w) / 2) + 'px';
-  target.style.top = Math.round((rect.height - h) / 2) + 'px';
-  if (view.zoom <= 1) { view.panX = 0; view.panY = 0; }
-  if (view.zoom !== 1) applyZoom(view);
+  target.style.left = Math.round(rect.width * (framing?.x ?? 0) + (frameW - w) / 2) + 'px';
+  target.style.top = Math.round(rect.height * (framing?.y ?? 0) + (frameH - h) / 2) + 'px';
+  if (view.zoom <= 1 && !view.transformTarget) { view.panX = 0; view.panY = 0; }
+  if (view.zoom !== 1 || view.transformTarget) applyZoom(view);
+  else updateZoomLabel(view);
+}
+
+function updateZoomLabel(view) {
+  const label = document.querySelector(`[data-zoom="${view.name}"] [data-zoom-label]`);
+  if (!label) return;
+  if ((view.name === 'raw' && !state.rawImage) || (view.name === 'proc' && !state.resultImage)) {
+    label.textContent = '—';
+    return;
+  }
+  const fit = view.name === 'disk' ? 1 : (view.fitW || view.canvas.width) / view.canvas.width;
+  label.textContent = (Math.round(view.zoom * fit * 100) || 1) + '%';
 }
 
 function clampPan(view) {
-  if (!view.body || view.zoom <= 1) { view.panX = 0; view.panY = 0; return; }
+  if (!view.body) { view.panX = 0; view.panY = 0; return; }
   const rect = view.body.getBoundingClientRect();
-  // How far the magnified picture overhangs its box, in CSS pixels.
-  const slackX = Math.max(0, (view.zoom - 1) * rect.width / 2);
-  const slackY = Math.max(0, (view.zoom - 1) * rect.height / 2);
+  // Give the full-disk workspace room to pan even when the image is fitted.
+  const slack = Math.max(view.transformTarget ? 0.28 : 0, (view.zoom - 1) / 2);
+  const slackX = slack * rect.width;
+  const slackY = slack * rect.height;
   view.panX = Math.max(-slackX, Math.min(slackX, view.panX));
   view.panY = Math.max(-slackY, Math.min(slackY, view.panY));
 }
@@ -18741,8 +19274,22 @@ function applyZoom(view) {
   clampPan(view);
   // For the Moon, only the image canvas is transformed: the overlay must stay
   // at a constant scale so the selection keeps its line width and handle size.
-  const target = view.name === 'disk' ? view.canvas : (view.stage || view.canvas);
-  if (target && view.name !== 'disk' && target === view.canvas) {
+  const target = view.name === 'disk' ? (view.transformTarget || view.canvas) : (view.stage || view.canvas);
+  if (view.name === 'disk' && view.transformTarget) {
+    const width = Math.max(1, Math.round(view.fitW * view.zoom));
+    const height = Math.max(1, Math.round(view.fitH * view.zoom));
+    target.style.width = width + 'px';
+    target.style.height = height + 'px';
+    target.style.left = Math.round((view.fitW - width) / 2 + view.panX) + 'px';
+    target.style.top = Math.round((view.fitH - height) / 2 + view.panY) + 'px';
+    const photo = $('disk-photo');
+    const imageWidth = state.diskImage?.naturalWidth || view.canvas.width;
+    target.style.imageRendering = width * (window.devicePixelRatio || 1) >= imageWidth
+      ? 'pixelated' : 'auto';
+    if (photo && !photo.hidden && diskSmoothPx() > 0 && state.diskImage) {
+      photo.style.filter = `blur(${diskSmoothPx() * width / state.diskImage.naturalWidth}px)`;
+    }
+  } else if (target && view.name !== 'disk' && target === view.canvas) {
     // The close-up canvas is its own stage.  Scaling it with a CSS transform
     // makes the compositor enlarge the already-rasterised element; a small
     // window then pixels out while a wide one keeps detail.  Change its CSS
@@ -18758,11 +19305,9 @@ function applyZoom(view) {
     target.style.left = Math.round(((rect ? rect.width : width) - width) / 2 + view.panX) + 'px';
     target.style.top = Math.round(((rect ? rect.height : height) - height) / 2 + view.panY) + 'px';
   } else if (target) {
-    target.style.transform =
-      `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`;
+    target.style.transform = `translate(${view.panX}px, ${view.panY}px) scale(${view.zoom})`;
   }
-  const label = document.querySelector(`[data-zoom="${view.name}"] [data-zoom-label]`);
-  if (label) label.textContent = Math.round(view.zoom * 100) + '%';
+  updateZoomLabel(view);
   // The labels are drawn at screen resolution, so any change of scale has to
   // redraw them: leaving them alone would stretch the old raster again, which
   // is the blur this layer was introduced to remove.
@@ -18771,9 +19316,14 @@ function applyZoom(view) {
   scheduleLabelReplan();
 }
 
-function setZoom(name, value) {
+function clampZoom(name, value) {
   const min = name === 'disk' ? DISK_MIN_ZOOM : MIN_ZOOM;
-  const zoom = Math.max(min, Math.min(MAX_ZOOM, value));
+  const max = name === 'disk' ? DISK_MAX_ZOOM : MAX_ZOOM;
+  return Math.max(min, Math.min(max, value));
+}
+
+function setZoom(name, value) {
+  const zoom = clampZoom(name, value);
   for (const view of zoomGroup(name)) {
     view.zoom = zoom;
     applyZoom(view);
@@ -18905,8 +19455,8 @@ function fillMoonInfo(g, prefix = '') {
   set('mi-dec', fmt(snapshot.dec_deg, 3) + '°');
   set('mi-elong', fmt(snapshot.elongation_deg, 2) + '°');
   set('mi-sunalt', fmt(snapshot.sun_elevation_deg, 2) + '°');
-  const earthText = g.earthshine_magnitudes_below_sunlight === undefined ? '—'
-    : `${fmt(g.earth_illuminated_percent, 1)} %　${fmt(g.earthshine_magnitudes_below_sunlight, 2)} mag`;
+  const apparent = g.earthshine?.earthshine_apparent_magnitude ?? g.earthshine_apparent_magnitude;
+  const earthText = apparent == null ? '—' : `${fmt(apparent, 2)} mag`;
   // The rest of this panel is the real Moon in the observer's sky; in a
   // far-side frame the earthshine number describes the *virtual* Earth, so the
   // word 假想 keeps the two sources from being read as one.
@@ -18917,14 +19467,76 @@ function fillMoonInfo(g, prefix = '') {
   set('mi-transit', localTime(rs.transit_utc, tz));
   set('mi-transit-alt', fmt(tr.elevation_deg, 2) + '°');
   set('mi-set', localTime(rs.set_utc, tz));
-  set('mi-nextrise', localTime(rs.next_rise_utc, tz));
+  const next = eventLocalParts(rs.next_rise_utc, tz);
+  const today = eventLocalParts(g.when_utc, tz);
+  const rise = eventLocalParts(rs.rise_utc, tz);
+  set('mi-nextrise', next.time === '—' ? next.time
+    : next.date !== today.date || next.date !== rise.date && rise.date !== '—'
+      ? `${next.date.slice(5)} ${next.time}` : next.time);
+  if (!prefix) fillPhaseEvents(g.phase_events, tz);
 }
 
-function loadImage(dataUrl) {
+const PRINCIPAL_PHASES = [
+  ['new_moon', '朔月', 'New Moon', 0, 90],
+  ['first_quarter', '上弦', 'First Quarter', 50, 90],
+  ['full_moon', '满月', 'Full Moon', 100, 90],
+  ['last_quarter', '下弦', 'Last Quarter', 50, 270],
+];
+
+function fillPhaseEvents(events, tz) {
+  const host = $('moon-phase-events');
+  if (!host || !events) return;
+  host.textContent = '';
+  const english = state.moonLang === 'en';
+  for (const side of ['previous', 'next']) {
+    const phases = PRINCIPAL_PHASES.map(([kind, zh, en, fraction, angle]) => {
+      const when = events[side]?.[kind];
+      const stamp = Date.parse(when);
+      return {when, stamp: Number.isFinite(stamp) ? stamp : Infinity, zh, en, fraction, angle};
+    }).sort((left, right) => left.stamp - right.stamp);
+    for (const {when, zh, en, fraction, angle} of phases) {
+      const phase = english ? en : zh;
+      const local = eventLocalParts(when, tz);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'ghost workspace-phase-date';
+      button.disabled = local.date === '—';
+      button.title = button.disabled ? phase
+        : `${local.date} ${local.time} · ${phase} · 双击设置观测时间`;
+      button.setAttribute('aria-label', button.title);
+      const image = document.createElement('canvas');
+      image.width = image.height = 36;
+      paintPhase(image.getContext('2d'), image, {
+        illuminated_percent: fraction, bright_limb_position_angle_deg: angle,
+      });
+      const date = document.createElement('span');
+      date.textContent = local.date.slice(5) || '—';
+      const time = document.createElement('span');
+      time.textContent = local.time;
+      button.append(image, date, time);
+      const jump = () => setMainTimeFromEventRow({when_utc: when, label: phase});
+      button.addEventListener('dblclick', jump);
+      button.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); jump(); }
+      });
+      host.append(button);
+    }
+  }
+}
+
+function loadImage(dataUrl, signal) {
   return new Promise((resolve, reject) => {
+    checkDiskAbort(signal);
     const img = new Image();
     let objectUrl = null;
+    const abort = () => {
+      release();
+      img.removeAttribute?.('src');
+      reject(new DOMException('图像解码已终止', 'AbortError'));
+    };
     const release = () => {
+      signal?.removeEventListener('abort', abort);
+      img.onload = img.onerror = null;
       if (objectUrl) {
         if (typeof URL !== 'undefined' && URL.revokeObjectURL) {
           URL.revokeObjectURL(objectUrl);
@@ -18933,6 +19545,7 @@ function loadImage(dataUrl) {
       }
     };
     img.onload = () => { release(); resolve(img); };
+    signal?.addEventListener('abort', abort, {once: true});
     // Safari refuses a very large PNG delivered as a data: URL (the
     // 10 000 px high-resolution frame crosses its data-URL/image limit and
     // fires onerror, which is what surfaced as "[object Event]").  A Blob URL
@@ -19117,6 +19730,7 @@ async function renderRegion(width, height, samples, label) {
       atmosphere: atmospherePayload(),
       processing: processingPayload(),
       ...lightPayload(),
+      manual_sun: state.manualSun,
       ...computePayload(),
       output: {
         width,
@@ -19133,12 +19747,11 @@ async function renderRegion(width, height, samples, label) {
       `${payload.info.image.shape[1]}×${payload.info.image.shape[0]} px`);
     return payload;
   } catch (error) {
-    clearInterval(renderTimer);
-    $('render-progress').classList.remove('on');
-    setProgressBar(0);
-    setProgressNote(controller.signal.aborted
-      ? '已终止' : '渲染失败：' + String(error.message || error));
-    showProgress(false);
+    if (renderProgressRun === progress) {
+      setProgressNote(controller.signal.aborted
+        ? '已终止' : '渲染失败：' + String(error.message || error));
+      clearRenderProgress(progress);
+    }
     throw error;
   } finally {
     if (state.renderAbort === controller) {
@@ -19325,13 +19938,6 @@ function describeResult(info, ms) {
     bits.push(`出射角 ${fmt(r.emergence_deg, 1)}°`,
               `日高 ${fmt(r.solar_elevation_deg, 1)}°`);
   }
-  // Earthshine is a property of the *light*, so the close-up reports what it
-  // was drawn with; a later reprocess (which never re-marches) must not blank
-  // the line, so the last render's block is remembered.
-  if (info.earthshine) state.earthshine = info.earthshine;
-  if (state.earthshine) {
-    describeEarthshine(state.earthshine, state.geometry || {});
-  }
   // 锐化半径 is quoted in the frame's own pixels, and the arcseconds beside it
   // are what the mask works out to on the sky -- the control is in pixels, so
   // the readout leads with pixels too.
@@ -19376,6 +19982,7 @@ function updateLockHint() {
   const ok = radio > 0;
   if (wanted && !ok) {
     box.checked = false;
+    paintTrainTabs();
     return false;
   }
   return wanted;
@@ -19436,19 +20043,17 @@ async function loadLimits() {
       }
       if (payload.limits.cpu_count) {
         LIMITS.cpu_count = Math.max(1, Number(payload.limits.cpu_count) || 1);
+        LIMITS.auto_band_workers = Number(payload.limits.auto_band_workers) || null;
         const parallel = $('parallel');
         if (parallel) {
           parallel.max = String(LIMITS.cpu_count);
-          const wanted = Number(parallel.value);
-          if (!Number.isFinite(wanted) || wanted < 1) {
-            // 自动: the machine's own core count, spelled out rather than left
-            // as a blank that only the tooltip explains.
-            parallel.value = String(LIMITS.cpu_count);
-          } else if (wanted > LIMITS.cpu_count) {
+          if (Number(parallel.value) > LIMITS.cpu_count) {
             parallel.value = String(LIMITS.cpu_count);
           }
-          parallel.title = '渲染按横带分给多个线程；调小可以给主机留出余量，调大则更快。'
-            + `（本机 ${LIMITS.cpu_count} 核；留空表示全部使用）`;
+          const autoWorkers = LIMITS.auto_band_workers;
+          parallel.placeholder = autoWorkers ? `自动（${autoWorkers}）` : '自动';
+          const budget = autoWorkers ? `最多 ${autoWorkers} 个线程` : '自动并行数';
+          parallel.title = `渲染按横带分给多个线程。留空使用${budget}，也可手动调整（本机 ${LIMITS.cpu_count} 核）。`;
         }
       }
       if (payload.data_sources) {
@@ -19465,13 +20070,7 @@ async function loadLimits() {
       // The menu's own rows have to agree with that floor -- and so does the
       // animation's copy of them.
       applyTerrainFloorToControls();
-      // The two disk resolutions are type-or-pick fields, not spinners: the
-      // published cap goes in the title (and is clamped on read) rather than on
-      // a `max` attribute a text input has no use for.
-      $('preview-px').title =
-        `瞄准用的预览分辨率，上限 ${LIMITS.preview_px} px；可从下拉里挑，也可直接填`;
-      $('disk-px').title =
-        `保存整月面的分辨率，上限 ${LIMITS.disk_px} px（服务端硬限制）；可从下拉里挑，也可直接填`;
+      syncDiskPreviewModes(payload.limits.disk_preview ?? payload.data_sources?.disk_preview);
       $('out-px').max = String(LIMITS.output_px);
       $('preview-px').value = String(previewPixels());
       $('disk-px').value = String(diskPixels());
@@ -19492,20 +20091,15 @@ function activeTarget() {
   return state.resultTab === 'proc' ? 'proc' : 'raw';
 }
 
-/** The instrument pane is tabbed too: one instrument, two sides of it. */
-/** The two panes the right-hand column still tabs between: the forecast and the
- *  animation.
- *
- *  后期处理 used to be the third, and is not one any more: it is a section of
- *  its own under the telescope, because post-processing a frame is the step
- *  after taking it and a tab put it behind a click in another column. */
+/** Switch between event forecasts, animation and 3D model exports. */
 function setProcTab(name) {
-  state.procTab = ['events', 'animation'].includes(name) ? name : 'events';
+  state.procTab = ['events', 'animation', 'model'].includes(name) ? name : 'events';
   for (const button of document.querySelectorAll('#proc-tabs .tab')) {
     button.setAttribute('aria-pressed', String(button.dataset.proc === state.procTab));
   }
   $('proc-events').hidden = state.procTab !== 'events';
   $('proc-animation').hidden = state.procTab !== 'animation';
+  $('proc-model').hidden = state.procTab !== 'model';
   if (state.procTab === 'events') {
     fillEventRange();
     loadEvents();
@@ -19518,6 +20112,7 @@ function setProcTab(name) {
     fillAnimationRange();
     refreshAnimationPlan();
   }
+  if (state.procTab === 'model') updateMeshPlan();
 }
 
 /** 3D模型: the current selection, as a solid STL.
@@ -19770,7 +20365,7 @@ function updateSampleHint(longMm, longKm) {
 }
 
 function meshFileName(info, format = 'stl') {
-  const when = ($('when').value || 'now').replace(/[:T-]/g, '').slice(0, 12);
+  const when = (info.photo_utc || $('when').value || '').replace(/\D/g, '').slice(0, 12) || 'now';
   const lat = Number(info.lat_deg || 0).toFixed(1);
   const lon = Number(info.lon_deg || 0).toFixed(1);
   const extension = format === 'glb' ? 'glb' : (format === 'blend' ? 'blend' : 'stl');
@@ -19868,7 +20463,7 @@ async function exportMesh(format = 'stl') {
         `起伏 ${fmt(info.relief_km, 2)} km，${modelSize}，${(info.n_faces || 0).toLocaleString()} 个三角面，` +
         `${mb.toFixed(1)} MB${grid}${cell}${source}${corrected}${form}${physical}` +
         (info.resolution_capped ? '；采样已到上限' : '') +
-        (info.terrain_limited ? '；采样细于 DEM，模型含插值' : '');
+        (info.terrain_limited ? '；采样细于 DEM，模型含插值' : '') + meshPhotoCoverage(info);
     }
     setStatus(`已导出 3D 模型 ${name}`);
   } catch (error) {
@@ -19877,6 +20472,144 @@ async function exportMesh(format = 'stl') {
   } finally {
     buttons.forEach((button) => { button.disabled = false; });
   }
+}
+
+let meshPhotoPair = null;
+
+function setMeshPhotoBusy(busy) {
+  $('mesh-photo-import').disabled = busy;
+  $('mesh-photo-glb').disabled = busy || !meshPhotoPair;
+  $('mesh-photo-blend').disabled = busy || !meshPhotoPair;
+}
+
+async function importMeshPhotoFiles(files) {
+  const list = Array.from(files || []);
+  const button = $('mesh-photo-import');
+  if (!list.length || button.disabled) return;
+  const problem = $('mesh-photo-error');
+  problem.hidden = true;
+  setMeshPhotoBusy(true);
+  try {
+    const projects = list.filter(file => /\.(moonlabel|moonlabeler|json)$/i.test(file.name)
+      || file.type === 'application/json');
+    const images = list.filter(file => !projects.includes(file) &&
+      (/^image\//.test(file.type) || /\.(jpe?g|png|tiff?|bmp|webp)$/i.test(file.name)));
+    if (!projects.length || !images.length) throw new Error('请同时选择原照片和 MoonLabeler 校准配置');
+    if (projects.length !== 1) throw new Error('每次请选择一份校准配置');
+    const calibration = projects[0];
+    if (calibration.size > 4 * 1024 * 1024) throw new Error('校准配置超过 4 MB');
+    let project;
+    try {
+      project = JSON.parse(await calibration.text());
+    } catch (error) {
+      throw new Error('无法读取校准配置 JSON');
+    }
+    if (project?.format !== 'MoonLabeler' || project.version !== 2) {
+      throw new Error('请选择 MoonLabeler v2 校准配置');
+    }
+    if (!project.geometry || !Array.isArray(project.matrix)) throw new Error('校准配置缺少配准参数');
+    const utc = project.utc || project.geometry.utc;
+    if (typeof utc !== 'string' || !utc.trim()) throw new Error('校准配置缺少拍摄时间');
+
+    // The same naming conventions as the map library, limited to selected files.
+    const normalized = name => name.normalize('NFC').toLowerCase();
+    const stem = name => normalized(name).replace(/\.[^.]+$/, '');
+    const original = normalized(String(project.image_path || '').split(/[\\/]/).pop());
+    let matches = images.filter(file => normalized(file.name) === original);
+    if (!matches.length) matches = images.filter(file => stem(file.name) === stem(calibration.name));
+    if (!matches.length && images.length === 1) matches = images;
+    if (matches.length !== 1) throw new Error('无法确定对应照片，请只选择配置对应的原照片');
+    const [photo] = matches;
+    if (photo.size === 0) throw new Error('照片为空');
+    if (photo.size > 64 * 1024 * 1024) throw new Error('照片超过 64 MB');
+    meshPhotoPair = {photo, project};
+    const info = $('mesh-photo-info');
+    info.textContent = [photo.name, calibration.name, utc].join(' · ');
+    info.hidden = false;
+    $('mesh-photo-download').hidden = true;
+    $('mesh-photo-status').hidden = true;
+  } catch (error) {
+    problem.textContent = String(error.message || error);
+    problem.hidden = false;
+  } finally {
+    setMeshPhotoBusy(false);
+  }
+}
+
+function meshPhotoImage(photo) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error('无法读取照片'));
+    reader.readAsDataURL(photo);
+  });
+}
+
+function syncMeshPhotoPresets() {
+  const select = $('mesh-photo-kmpx-preset');
+  const current = [...select.options].find((option) => option.value === select.value);
+  const atLimit = /上限/.test(current?.textContent || '');
+  copyPresetOptions('out-kmpx-preset', select.id);
+  const options = [...select.options];
+  const chosen = options.find((option) => !option.disabled && (atLimit
+    ? /上限/.test(option.textContent) : option.value === current?.value));
+  select.value = chosen?.value || (options.some((option) =>
+    option.value === '0.5' && !option.disabled) ? '0.5' : 'disk');
+  $('mesh-photo-km').hidden = select.value !== 'custom';
+}
+
+async function exportPhotoModel(format) {
+  if (!meshPhotoPair || $('mesh-photo-import').disabled) return;
+  const status = $('mesh-photo-status');
+  const preset = $('mesh-photo-kmpx-preset').value;
+  let step = Number(preset);
+  if (preset === 'custom') step = num('mesh-photo-km');
+  if (preset === 'disk') step = diskKmPerPixel();
+  status.hidden = false;
+  if (!(Number.isFinite(step) && step > 0)) {
+    status.textContent = preset === 'disk'
+      ? '全月面预览尚未就绪，请选择数值档位。' : '物理分辨率须为正数。';
+    return;
+  }
+  const isBlend = format === 'blend';
+  const label = isBlend ? 'Blender 场景' : 'GLB';
+  const {photo, project} = meshPhotoPair;
+  setMeshPhotoBusy(true);
+  $('mesh-photo-error').hidden = true;
+  status.textContent = '正在生成 ' + label + '…';
+  try {
+    const image = await meshPhotoImage(photo);
+    const response = await fetch(isBlend ? '/api/mesh/blender' : '/api/mesh/file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mesh: {source: 'photo', format: 'glb', km_per_sample: step},
+        photo_texture: {project, image},
+      }),
+    });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(problem.error || '生成失败（HTTP ' + response.status + '）');
+    }
+    const header = response.headers.get('X-Moonlib-Mesh-Info');
+    const info = header ? JSON.parse(decodeURIComponent(header)) : {};
+    const name = meshFileName(info, format);
+    showMeshDownload(await response.blob(), name, 'mesh-photo-download');
+    status.textContent = ['已生成 ' + label,
+      Number.isFinite(info.sample_km) && fmt(info.sample_km, 3) + ' km/格',
+      Number.isFinite(info.photo_coverage) && '实拍覆盖 ' + fmt(100 * info.photo_coverage, 1) + '%',
+      info.resolution_capped && '已达采样上限',
+      info.terrain_limited && '采样细于 DEM，模型含插值',
+    ].filter(Boolean).join(' · ');
+  } catch (error) {
+    status.textContent = '生成失败：' + (error.message || error);
+  } finally {
+    setMeshPhotoBusy(false);
+  }
+}
+
+function meshPhotoCoverage(info) {
+  return Number.isFinite(info.photo_coverage) ? `；实拍覆盖 ${(100 * info.photo_coverage).toFixed(1)}%` : '';
 }
 
 function moonFileName(info, format = 'glb') {
@@ -20057,7 +20790,7 @@ async function exportBlenderPreview() {
       status.textContent =
         `已生成 ${name}：模型 ${fmt(info.long_side_mm, 0)}×` +
         `${fmt(info.short_side_mm, 1)} mm，${mb.toFixed(1)} MB，${texture}` +
-        `${physical}，Studio / Lunar Sun / Lunar Terminator，默认 ${light}${solar}`;
+        `${physical}，Studio / Lunar Sun / Lunar Terminator，默认 ${light}${solar}` + meshPhotoCoverage(info);
     }
     setStatus(`已生成 Blender 预览场景 ${name}`);
   } catch (error) {
@@ -20068,32 +20801,19 @@ async function exportBlenderPreview() {
   }
 }
 
-/** 成像模拟 / 后期处理 / 3D模型: three pages of one parameter block.
- *
- *  The first two follow the light path: seeing, diffraction and sharpening
- *  happen before the sensor records the frame; contrast, colour, noise and
- *  rotation happen to the finished picture.  The third is not a picture at
- *  all: it cuts the selection into a printable solid.  Mirror and 更新图像
- *  live outside the two image pages because either of them wants those. */
+/** Imaging and post-processing share the mirror and refresh controls. */
 function setProcImageTab(name) {
-  state.procImageTab = ['imaging', 'post', 'model'].includes(name)
-    ? name : 'imaging';
+  state.procImageTab = name === 'post' ? 'post' : 'imaging';
   for (const button of document.querySelectorAll('#proc-image-tabs .tab')) {
     button.setAttribute('aria-pressed',
       String(button.dataset.image === state.procImageTab));
   }
   $('proc-imaging').hidden = state.procImageTab !== 'imaging';
   $('proc-post').hidden = state.procImageTab !== 'post';
-  $('proc-model').hidden = state.procImageTab !== 'model';
   // One 复位 per page: the visible button is also the only one a press can
   // reach, so it cannot clear the other page's parameters by accident.
   $('proc-reset-imaging').hidden = state.procImageTab !== 'imaging';
   $('proc-reset-post').hidden = state.procImageTab !== 'post';
-  // 镜像 / 更新图像 belong to the image pages; the 3D page is a file
-  // exporter and has no picture to process.
-  const actions = document.querySelector('.proc-actions');
-  if (actions) actions.hidden = state.procImageTab === 'model';
-  if (state.procImageTab === 'model') updateMeshPlan();
 }
 
 /** The animation's default range: one night either side of the current time.
@@ -20157,17 +20877,20 @@ async function loadClairMenu(force = false) {
     const payload = force
       ? await post('/api/clair-obscur/refresh', {})
       : await getJson('/api/clair-obscur');
-    state.clairRows = payload.events || [];
-    if (String(state.eventKind || '').startsWith('clair:')
-        && !state.clairRows.some((entry) => entry.kind === state.eventKind)) {
-      state.eventKind = 'full_moon';
-    }
-    buildEventKinds();
-    if (force) setStatus(`已读取 ${state.clairRows.length} 条 Clair-Obscur 事件`);
+    applyClairCatalogue(payload);
   } catch (error) {
     setStatus('Clair-Obscur 列表读取失败：' + String(error.message || error),
       'error');
   }
+}
+
+function applyClairCatalogue(payload) {
+  state.clairRows = payload.events || [];
+  if (String(state.eventKind || '').startsWith('clair:')
+      && !state.clairRows.some((entry) => entry.kind === state.eventKind)) {
+    state.eventKind = 'full_moon';
+  }
+  buildEventKinds();
 }
 
 /** The kind switches: one at a time, so they are radio buttons in pills. */
@@ -20179,6 +20902,7 @@ function buildEventKinds() {
   // effects come from the editable CSV, already sorted by reference
   // colongitude (余经度); the menu shows that value with the event name.
   const fixed = [
+    ['today', '当日推荐', '按主界面时间和观测地点列出当日可见的事件'],
     ['new_moon', '朔月'], ['first_quarter', '上弦月'],
     ['full_moon', '满月'], ['last_quarter', '下弦月'],
     ['supermoon', '超级月亮'],
@@ -20263,6 +20987,9 @@ function buildEventKinds() {
 }
 
 function syncEventKinds() {
+  for (const id of ['events-start', 'events-end', 'events-start-sync', 'events-end-sync']) {
+    if ($(id)) $(id).disabled = state.eventKind === 'today';
+  }
   for (const chip of document.querySelectorAll('#event-kinds .mark-chip')) {
     const box = chip.querySelector ? chip.querySelector('input') : null;
     const on = !!box && box.value === state.eventKind;
@@ -20281,24 +21008,54 @@ function syncEventKinds() {
  *
  * The list is the answer: no sentence above it explaining what a list is.
  */
+let eventRequest = 0;
+let recommendationKey = '';
+let recommendationTimer;
+
+function recommendationDateKey() {
+  return ['when', 'tz', 'lat', 'lon'].map((id) => id === 'when'
+    ? $(id).value.slice(0, 10) : $(id).value).join('|');
+}
+
+function refreshRecommendationForDate() {
+  if (state.eventKind !== 'today' || $('proc-events').hidden || state.eventImported) return;
+  clearTimeout(recommendationTimer);
+  recommendationTimer = setTimeout(() => {
+    if (state.eventKind === 'today' && !$('proc-events').hidden && !state.eventImported
+        && recommendationDateKey() !== recommendationKey) loadEvents();
+  }, 120);
+}
+
 async function loadEvents() {
   const host = $('event-list');
   if (!host) return;
+  const request = ++eventRequest;
+  const kind = state.eventKind;
   const start = $('events-start').value;
   const end = $('events-end').value;
-  if (!start || !end) return;
+  if (kind !== 'today' && (!start || !end)) return;
   host.innerHTML = '';
-  if (state.eventKind === 'crescent') {
+  if (kind === 'today') {
+    recommendationKey = recommendationDateKey();
+    host.textContent = '正在查找当日可见事件…';
+  }
+  state.eventForecastDate = '';
+  if (kind === 'crescent') {
     try {
       const payload = await post('/api/crescents', {
-        when: whenPayload(), start, end, limit: 15,
+        when: whenPayload(), start, end, limit: 50,
       });
+      if (request !== eventRequest) return;
       state.crescentItems = payload.items || [];
+      if (state.eventTable[0]?.kind !== 'crescent') {
+        state.eventSort = { key: 'illumination', dir: 1 };
+      }
       state.eventTable = state.crescentItems.map(crescentEventRow);
       state.eventImported = false;
       renderCrescents(state.crescentItems);
       afterEventRows();
     } catch (error) {
+      if (request !== eventRequest) return;
       const row = document.createElement('div');
       row.className = 'event-row';
       row.textContent = '极低照明度预报失败：' + String(error.message || error);
@@ -20310,17 +21067,20 @@ async function loadEvents() {
   }
   try {
     const payload = await post('/api/events', {
-      when: whenPayload(), kind: state.eventKind, start, end,
+      when: whenPayload(), kind, ...(kind === 'today' ? {} : { start, end }),
     });
+    if (request !== eventRequest) return;
+    state.eventForecastDate = kind === 'today' ? (payload.date || '') : '';
     state.crescentItems = [];
     state.eventTable = (payload.events || []).map(eventRowFromForecast);
     state.eventImported = false;
     // 显示掩星 only has something to draw after this forecast has been asked
     // for: keep the occultations (the ones with a contact window) so the layer
     // can find the event the main page's clock is inside.
-    if (state.eventKind === 'planet_occultation') {
+    if (kind === 'planet_occultation' || kind === 'today') {
       state.occultationEvents = (payload.events || [])
-        .filter((event) => event.window_start_utc && event.window_end_utc
+        .filter((event) => event.kind === 'planet_occultation'
+          && event.window_start_utc && event.window_end_utc
           && event.metrics && event.metrics.planet)
         .map((event) => ({
           window_start_utc: event.window_start_utc,
@@ -20329,7 +21089,7 @@ async function loadEvents() {
           metrics: event.metrics,
         }));
       syncOccultationTrack();
-    } else if (state.eventKind === 'planet_conjunction') {
+    } else if (kind === 'planet_conjunction') {
       // The conjunction half of the split has no covered event, so it cannot
       // leave a stale occultation track from an earlier forecast on screen.
       state.occultationEvents = [];
@@ -20338,6 +21098,8 @@ async function loadEvents() {
     renderEvents(payload.events || []);
     afterEventRows();
   } catch (error) {
+    if (request !== eventRequest) return;
+    host.textContent = '';
     const row = document.createElement('div');
     row.className = 'event-row';
     row.textContent = '事件预报失败：' + String(error.message || error);
@@ -20351,6 +21113,12 @@ async function loadEvents() {
  *
  * `label` is already the type-specific name (月偏食, not 月食), and the window
  * fields are the optional range an X/V event or a crescent session carries. */
+function eventNote(detail) {
+  return String(detail || '').split(/　+/)
+    .filter(part => !/^持续\s*\d+(?:\.\d+)?\s*(?:min|分钟|h|小时)$/i.test(part.trim()))
+    .join('　').trim();
+}
+
 function eventRowFromForecast(event) {
   return {
     kind: String(event.kind || 'event'),
@@ -20359,7 +21127,7 @@ function eventRowFromForecast(event) {
     altitude_deg: Number.isFinite(Number(event.altitude_deg))
       ? Number(event.altitude_deg) : null,
     observable: event.observable !== false,
-    detail: String(event.detail || ''),
+    detail: eventNote(event.detail),
     metrics: (event.metrics && typeof event.metrics === 'object')
       ? event.metrics : null,
     window_start_utc: event.window_start_utc || null,
@@ -20379,9 +21147,8 @@ function crescentEventRow(item) {
     when_utc: item.best_utc,
     altitude_deg: Number.isFinite(elevation) ? elevation : null,
     observable: !Number.isFinite(elevation) || elevation > 0.0,
-    detail: `照亮 ${Number.isFinite(illuminate) ? illuminate.toFixed(2) : '—'}%`
-      + `　距角 ${Number.isFinite(elongation) ? elongation.toFixed(1) : '—'}°`
-      + `　${item.night || ''}${item.session === 'sunset' ? ' 日落时段' : ' 日出时段'}`,
+    detail: [item.night, { sunrise: '日出时段', sunset: '日落时段' }[item.session]]
+      .filter(Boolean).join('　'),
     metrics: {
       ...((item.metrics && typeof item.metrics === 'object') ? item.metrics : {}),
       // The session report measured these at the same best moment; prefer its
@@ -20452,8 +21219,7 @@ function renderCrescents(items) {
     row.addEventListener('dblclick', () => {
       const stamp = Date.parse(item.best_utc);
       if (!Number.isFinite(stamp)) return;
-      $('when').value = new Date(stamp + tz * 3600 * 1000)
-        .toISOString().slice(0, 19);
+      writeWhenField(new Date(stamp + tz * 3600 * 1000).toISOString().slice(0, 19));
       state.timeMode = 'manual';
       if ($('auto-refresh').checked) refreshDisk();
       setStatus(`时间已设为 ${$('when').value}（${item.night}，照亮 `
@@ -20487,10 +21253,11 @@ function renderEvents(events) {
   host.innerHTML = '';
   const tz = Number($('tz').value) || 0;
   const shown = visibleEventRows(events);
-  if (!shown.length && events && events.length) {
+  const today = state.eventKind === 'today';
+  if (!shown.length && (today || (events && events.length))) {
     const line = document.createElement('div');
     line.className = 'event-row';
-    line.textContent = '没有可见事件';
+    line.textContent = today ? '当日没有可见的预报事件' : '没有可见事件';
     host.appendChild(line);
     return;
   }
@@ -20503,19 +21270,31 @@ function renderEvents(events) {
     const when = document.createElement('b');
     when.textContent = shape.toISOString().slice(0, 16).replace('T', ' ');
     const detail = document.createElement('span');
-    // The altitude is one of the numbers in the detail and the row is greyed
-    // when it is below the horizon, so a sentence saying so as well was a
-    // third copy of the same fact.
     const range = eventRangeText(eventRowFromForecast(event), tz);
-    // These three forecasts already say what they are in the selected kind;
-    // repeating the name on every preview row pushed the useful numbers off
-    // the line.  The table window still has its 事件 column.
-    const prefix = EVENT_LIST_NO_LABEL.has(event.kind) ? '' : `${event.label}　`;
-    detail.textContent = `${prefix}${range ? `窗口 ${range}　` : ''}${event.detail}`;
+    const label = !today && EVENT_LIST_NO_LABEL.has(event.kind)
+      ? '' : event.label;
+    const parts = [label, range ? `窗口 ${range}` : ''];
+    if (event.metrics) {
+      // The compact list has no columns. Read its measurements from the same
+      // fields as the table so they never have to be duplicated in a note.
+      let fields = [];
+      if (event.kind === 'cheshire_moon') fields = ['rise', 'illumination', 'ecliptic', 'equator'];
+      else if (['new_moon', 'full_moon', 'first_quarter', 'last_quarter',
+        'supermoon', 'micromoon'].includes(event.kind)) fields = ['diameter', 'distance', 'altitude'];
+      else if (range) fields = ['altitude'];
+      else if (['highest_moon', 'lowest_moon', 'annual_extremes',
+        'lunar_eclipse'].includes(event.kind)) fields = ['altitude'];
+      for (const key of fields) {
+        const value = eventCellText(event, key, tz);
+        if (value !== '—') parts.push(key === 'rise' ? value : EVENT_COLUMNS[key] + ' ' + value);
+      }
+    }
+    parts.push(eventNote(event.detail));
+    detail.textContent = parts.filter(Boolean).join('　');
     row.append(when, detail);
     row.addEventListener('dblclick', () => {
       setMainTimeFromEventRow(eventRowFromForecast(event));
-      state.eventKind = event.kind;
+      if (!today) state.eventKind = event.kind;
       syncEventKinds();
     });
     host.appendChild(row);
@@ -20558,10 +21337,14 @@ function setMainTimeFromEventRow(row) {
     return;
   }
   const tz = Number($('tz').value) || 0;
-  $('when').value = new Date(stamp + tz * 3600 * 1000)
-    .toISOString().slice(0, 19);
+  writeWhenField(new Date(stamp + tz * 3600 * 1000).toISOString().slice(0, 19));
   state.timeMode = 'manual';
-  if ($('auto-refresh').checked) refreshDisk();
+  const anchor = row.kind?.startsWith('clair:') && (row.metrics?.anchor
+    || state.clairRows.find(entry => entry.kind === row.kind)?.anchor);
+  const temporaryMark = Number.isFinite(anchor?.lon) && Number.isFinite(anchor?.lat)
+    ? { lon: anchor.lon, lat: anchor.lat } : null;
+  if (temporaryMark) setTemporaryMark(temporaryMark);
+  if ($('auto-refresh').checked) refreshDisk({temporaryMark});
   // Jumping to a row is how a reader enters an occultation; the layer has to
   // notice the clock moved even though no change event was fired.
   syncOccultationTrack();
@@ -20577,9 +21360,11 @@ function afterEventRows() {
   const total = state.eventTable.length;
   const shown = visibleEventRows(state.eventTable).length;
   if (count) {
-    count.textContent = total
+    const amount = total
       ? (state.eventVisibleOnly ? `${shown} / ${total} 条` : `${total} 条`)
       : '无结果';
+    count.textContent = state.eventKind === 'today' && !state.eventImported && state.eventForecastDate
+      ? `${state.eventForecastDate} · ${amount}` : amount;
   }
   renderEventWindowRows();
 }
@@ -20645,6 +21430,7 @@ const PHASE_COLUMNS_NO_EARTHSHINE = PHASE_COLUMNS.filter(
   (key) => key !== 'earthshine');
 
 const EVENT_COLUMN_SETS = {
+  today: ['date', 'time', 'label', 'start', 'end', 'altitude', 'azimuth'],
   full_moon: PHASE_COLUMNS_NO_EARTHSHINE,
   new_moon: PHASE_COLUMNS,
   first_quarter: PHASE_COLUMNS,
@@ -20694,27 +21480,15 @@ for (const key of ['platos_hook', 'hesiodus_sunrise_ray',
                    'l_shaped_mountain', 'cauchys_interrupted_shadow',
                    'cassini_moon_maiden', 'aries_hoofprint',
                    'gruithuisens_lunar_city']) {
-  EVENT_COLUMNS[key] = RAY_COLUMNS;
+  EVENT_COLUMN_SETS[key] = RAY_COLUMNS;
 }
 
-function eventColumnsFor(kind) {
-  const base = EVENT_COLUMN_SETS[kind]
-    || ['date', 'time', 'label', 'altitude', 'detail'];
-  // 天光状态 is its own column on every forecast: a prose note in 备注 meant the
-  // reader had to scan the last cell to find the one property that decides
-  // whether the event can be seen at all.  It sits immediately before 备注
-  // when that column exists, so the two kinds of "note" stay separable.
-  const columns = base.filter((key) => key !== 'detail');
-  if (!columns.includes('daylight')) columns.push('daylight');
-  // 备注 is appended to every forecast except tables whose columns already
-  // carry their state/geometry (Cheshire and limb-target windows), and the
-  // planet tables -- 距月心 and 行星视直径 are columns there, so an empty
-  // prose cell beside them would be a column of nothing.
-  if (kind === 'cheshire_moon' || kind === 'libration_target'
-      || kind === 'planet_conjunction' || kind === 'planet_occultation') {
-    return columns;
+function eventColumnsFor(kind, rows = []) {
+  const base = kind.startsWith('clair:') ? RAY_COLUMNS : EVENT_COLUMN_SETS[kind];
+  const columns = [...(base || ['date', 'time', 'label', 'altitude']), 'daylight'];
+  if (rows.some((row) => String(row.detail || '').trim())) {
+    columns.push('detail');
   }
-  columns.push('detail');
   return columns;
 }
 
@@ -20843,7 +21617,7 @@ function eventColumnDefaultWidth(kind, key) {
   return widths[key] || 80;
 }
 
-function renderEventHeader(kind) {
+function renderEventHeader(kind, columns) {
   const head = $('event-window-head');
   if (!head) return;
   head.innerHTML = '';
@@ -20851,7 +21625,7 @@ function renderEventHeader(kind) {
   if (colgroup) colgroup.innerHTML = '';
   if (!state.eventColumnWidths[kind]) state.eventColumnWidths[kind] = {};
   const saved = state.eventColumnWidths[kind];
-  for (const key of eventColumnsFor(kind)) {
+  for (const key of columns) {
     const width = Math.max(40, Number(saved[key]) || eventColumnDefaultWidth(kind, key));
     saved[key] = width;
     let col = null;
@@ -20898,7 +21672,6 @@ function renderEventHeader(kind) {
     });
     head.appendChild(th);
   }
-  const columns = eventColumnsFor(kind);
   if (state.eventSort && !columns.includes(state.eventSort.key)) {
     state.eventSort = { key: 'date', dir: 1 };
   }
@@ -21009,6 +21782,7 @@ function eventCellText(row, key, tz) {
       const value = (row.metrics || {}).daylight;
       return value === true ? '白昼' : value === false ? '夜间' : '—';
     }
+    case 'detail': return eventNote(row.detail) || '—';
     default: return row.detail || '—';
   }
 }
@@ -21023,9 +21797,10 @@ function renderEventWindowRows() {
   // that case the first row names the columns (a table cannot have one header
   // per row).  Using the *unsorted* first row keeps the header stable while a
   // column is being clicked.
-  const kind = (state.eventTable[0] && state.eventTable[0].kind) || 'full_moon';
-  renderEventHeader(kind);
-  const columns = eventColumnsFor(kind);
+  const kind = state.eventKind === 'today' && !state.eventImported
+    ? 'today' : (state.eventTable[0] && state.eventTable[0].kind) || 'full_moon';
+  const columns = eventColumnsFor(kind, state.eventTable);
+  renderEventHeader(kind, columns);
   // The header may have reset a sort key that the new column set does not
   // contain; sort again with the key that is actually shown.
   const rows = sortedEventRows();
@@ -21090,43 +21865,44 @@ function renderImportedEventList() {
 }
 
 /** The editable box of the event table, clamped to the viewport. */
-function eventWindowBox() {
-  const viewportW = Math.max(480, window.innerWidth || 1280);
-  const viewportH = Math.max(320, window.innerHeight || 800);
-  const box = state.eventWindowBox || {
+function eventWindowBox(id = 'event-window') {
+  const viewportW = window.innerWidth || 1280;
+  const viewportH = window.innerHeight || 800;
+  const box = state.eventWindowBoxes[id] || {
     width: Math.min(1280, viewportW * 0.92),
     height: Math.min(760, viewportH * 0.76),
     left: (viewportW - Math.min(1280, viewportW * 0.92)) / 2,
     top: (viewportH - Math.min(760, viewportH * 0.76)) / 2,
   };
-  box.width = Math.max(420, Math.min(viewportW - 8, box.width));
-  box.height = Math.max(240, Math.min(viewportH - 8, box.height));
+  box.width = Math.min(viewportW - 8, Math.max(420, box.width));
+  box.height = Math.min(viewportH - 8, Math.max(240, box.height));
   box.left = Math.max(4, Math.min(viewportW - box.width - 4, box.left));
   box.top = Math.max(4, Math.min(viewportH - box.height - 4, box.top));
-  state.eventWindowBox = box;
+  state.eventWindowBoxes[id] = box;
   return box;
 }
 
-function applyEventWindowBox() {
-  const node = $('event-window');
+function applyEventWindowBox(id = 'event-window') {
+  const node = $(id);
   if (!node) return;
-  const box = eventWindowBox();
+  const box = eventWindowBox(id);
   node.style.left = `${Math.round(box.left)}px`;
   node.style.top = `${Math.round(box.top)}px`;
   node.style.width = `${Math.round(box.width)}px`;
   node.style.height = `${Math.round(box.height)}px`;
 }
 
-function wireEventWindow() {
-  const node = $('event-window');
-  const head = $('event-window-headbar');
+function wireEventWindow(id = 'event-window') {
+  const node = $(id);
+  const head = $(id + '-headbar');
   if (!node || !head) return;
+  let drag = null;
   const begin = (event, mode) => {
     if (event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
-    const box = eventWindowBox();
-    state.eventWindowDrag = {
+    const box = eventWindowBox(id);
+    drag = {
       mode, startX: event.clientX, startY: event.clientY,
       box: { ...box },
     };
@@ -21142,7 +21918,6 @@ function wireEventWindow() {
     });
   }
   window.addEventListener('pointermove', (event) => {
-    const drag = state.eventWindowDrag;
     if (!drag) return;
     const dx = event.clientX - drag.startX;
     const dy = event.clientY - drag.startY;
@@ -21161,30 +21936,30 @@ function wireEventWindow() {
         box.top += dy;
         box.height -= dy;
       }
-      if (box.width < 420) {
-        if (drag.mode.includes('w')) box.left -= 420 - box.width;
-        box.width = 420;
+      const minWidth = Math.min(420, (window.innerWidth || 1280) - 8);
+      const minHeight = Math.min(240, (window.innerHeight || 800) - 8);
+      if (box.width < minWidth) {
+        if (drag.mode.includes('w')) box.left -= minWidth - box.width;
+        box.width = minWidth;
       }
-      if (box.height < 240) {
-        if (drag.mode.includes('n')) box.top -= 240 - box.height;
-        box.height = 240;
+      if (box.height < minHeight) {
+        if (drag.mode.includes('n')) box.top -= minHeight - box.height;
+        box.height = minHeight;
       }
     }
-    state.eventWindowBox = box;
-    applyEventWindowBox();
+    state.eventWindowBoxes[id] = box;
+    applyEventWindowBox(id);
     event.preventDefault();
   });
   const end = () => {
-    if (!state.eventWindowDrag) return;
-    state.eventWindowDrag = null;
-    applyEventWindowBox();
+    if (!drag) return;
+    drag = null;
+    applyEventWindowBox(id);
   };
   window.addEventListener('pointerup', end);
   window.addEventListener('pointercancel', end);
   window.addEventListener('resize', () => {
-    if ($('event-window-backdrop') && !$('event-window-backdrop').hidden) {
-      applyEventWindowBox();
-    }
+    if (!$(id + '-backdrop')?.hidden) applyEventWindowBox(id);
   });
 }
 
@@ -21208,6 +21983,187 @@ async function openEventWindow() {
 function closeEventWindow() {
   const backdrop = $('event-window-backdrop');
   if (backdrop) backdrop.hidden = true;
+}
+
+const clairEditor = {
+  rows: [], columns: [], revision: '', sort: null, dirty: false, busy: false,
+};
+const CLAIR_NUMBER_COLUMNS = new Set([
+  '锚点纬度', '锚点经度', '余经度', '余经度误差',
+  '起始太阳高度', '结束太阳高度', '最佳时刻太阳高度',
+]);
+const clairCollator = new Intl.Collator('zh', { numeric: true, sensitivity: 'base' });
+
+function setClairEditorStatus(text, error = false) {
+  const status = $('clair-editor-status');
+  status.textContent = text;
+  status.dataset.error = String(error);
+}
+
+function syncClairEditorButtons() {
+  for (const action of ['refresh', 'restore', 'clear', 'add', 'save', 'close']) {
+    $(`clair-editor-${action}`).disabled = clairEditor.busy
+      || (action === 'save' && !clairEditor.dirty)
+      || (['add', 'restore', 'clear'].includes(action) && !clairEditor.revision);
+  }
+  for (const field of $('clair-editor-rows').querySelectorAll('input')) {
+    field.disabled = clairEditor.busy;
+  }
+}
+
+function renderClairEditor() {
+  const { rows, columns, sort } = clairEditor;
+  const header = $('clair-editor-head');
+  const body = $('clair-editor-rows');
+  header.innerHTML = '';
+  body.innerHTML = '';
+  for (const column of ['来源', ...columns]) {
+    const th = document.createElement('th');
+    const button = document.createElement('button');
+    th.className = 'sortable';
+    th.scope = 'col';
+    if (sort?.column === column) {
+      th.dataset.order = sort.dir > 0 ? '↑' : '↓';
+      th.setAttribute('aria-sort', sort.dir > 0 ? 'ascending' : 'descending');
+    }
+    button.type = 'button';
+    button.textContent = column;
+    button.addEventListener('click', () => {
+      clairEditor.sort = { column, dir: sort?.column === column ? -sort.dir : 1 };
+      renderClairEditor();
+      [...header.querySelectorAll('button')].find((item) => item.textContent === column)?.focus();
+    });
+    th.appendChild(button);
+    header.appendChild(th);
+  }
+  const sorted = rows.filter((row) => !row.fresh);
+  const source = (row) => row.original ? '原生' : '自定义';
+  if (sort) {
+    const value = (row) => sort.column === '来源' ? source(row) : row.values[sort.column].trim();
+    const number = (raw) => Number(raw.replaceAll('°', '').replace(',', '.'));
+    sorted.sort((a, b) => {
+      const first = value(a);
+      const second = value(b);
+      if (!first || !second) return Number(!first) - Number(!second);
+      const numeric = CLAIR_NUMBER_COLUMNS.has(sort.column)
+        && Number.isFinite(number(first)) && Number.isFinite(number(second));
+      return sort.dir * (numeric ? number(first) - number(second) : clairCollator.compare(first, second));
+    });
+  }
+  for (const row of [...sorted, ...rows.filter((entry) => entry.fresh)]) {
+    const tr = document.createElement('tr');
+    const origin = document.createElement('td');
+    origin.textContent = source(row) + (row.error ? ' · 无效' : '');
+    origin.dataset.error = String(Boolean(row.error));
+    if (row.error) origin.title = row.error;
+    tr.appendChild(origin);
+    for (const column of columns) {
+      const td = document.createElement('td');
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.value = row.values[column];
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.setAttribute('aria-label', column);
+      if (column === '事件') input.dataset.clairTitle = '';
+      if (CLAIR_NUMBER_COLUMNS.has(column)) input.setAttribute('inputmode', 'decimal');
+      input.addEventListener('input', () => {
+        row.values[column] = input.value;
+        clairEditor.dirty = true;
+        syncClairEditorButtons();
+        setClairEditorStatus('有未保存的更改');
+      });
+      td.appendChild(input);
+      tr.appendChild(td);
+    }
+    body.appendChild(tr);
+  }
+  syncClairEditorButtons();
+}
+
+async function clairEditorAction(action) {
+  if (clairEditor.busy) return;
+  const prompt = {
+    refresh: clairEditor.dirty ? '刷新将舍弃未保存的更改。继续吗？' : '',
+    restore: '将原生事件还原到默认参数？',
+    clear_custom: '清空所有自定义事件？',
+  }[action];
+  if (prompt && !window.confirm(prompt + (clairEditor.dirty && action !== 'refresh'
+    ? ' 未保存的更改将被舍弃。' : ''))) return;
+  clairEditor.busy = true;
+  syncClairEditorButtons();
+  setClairEditorStatus('正在读取事件参数…');
+  try {
+    const payload = action === 'open'
+      ? await getJson('/api/clair-obscur/editor')
+      : await post('/api/clair-obscur/editor', {
+        action, revision: clairEditor.revision,
+        ...(action === 'save' ? { rows: clairEditor.rows } : {}),
+      });
+    Object.assign(clairEditor, {
+      rows: payload.rows, columns: payload.columns, revision: payload.revision, dirty: false,
+    });
+    renderClairEditor();
+    const invalid = payload.rows.filter((row) => row.error).length;
+    const result = { save: '已保存', restore: '已还原原生事件', clear_custom: '已清空自定义事件' }[action];
+    setClairEditorStatus([result, `${payload.rows.length} 条事件`,
+      invalid ? `${invalid} 条参数无效，已隐藏于预报` : ''].filter(Boolean).join(' · '), invalid > 0);
+    if (payload.catalogue) {
+      const forecast = state.eventKind === 'today' || state.eventKind?.startsWith('clair:');
+      applyClairCatalogue(payload.catalogue);
+      if (forecast && !state.eventImported) loadEvents();
+    }
+  } catch (error) {
+    setClairEditorStatus(String(error.message || error), true);
+  } finally {
+    clairEditor.busy = false;
+    syncClairEditorButtons();
+  }
+}
+
+function wireClairEditor() {
+  const backdrop = $('clair-editor-backdrop');
+  const opener = $('clair-editor-open');
+  const close = () => {
+    if (clairEditor.busy || (clairEditor.dirty && !window.confirm('舍弃未保存的更改？'))) return;
+    clairEditor.dirty = false;
+    backdrop.hidden = true;
+    opener.focus();
+  };
+  wireEventWindow('clair-editor');
+  opener.addEventListener('click', async () => {
+    applyEventWindowBox('clair-editor');
+    backdrop.hidden = false;
+    await clairEditorAction('open');
+    if (!backdrop.hidden && !backdrop.contains(document.activeElement)) $('clair-editor-close').focus();
+  });
+  $('clair-editor-close').addEventListener('click', close);
+  backdrop.addEventListener('click', (event) => { if (event.target === backdrop) close(); });
+  document.addEventListener('keydown', (event) => {
+    if (!backdrop.hidden && event.key === 'Escape') {
+      event.stopImmediatePropagation();
+      close();
+    }
+  }, true);
+  for (const [button, action] of [
+    ['refresh', 'refresh'], ['restore', 'restore'], ['clear', 'clear_custom'], ['save', 'save'],
+  ]) {
+    $(`clair-editor-${button}`).addEventListener('click', () => clairEditorAction(action));
+  }
+  $('clair-editor-add').addEventListener('click', () => {
+    clairEditor.rows.push({
+      original: '', values: Object.fromEntries(clairEditor.columns.map((column) => [column, ''])),
+      fresh: true,
+    });
+    clairEditor.dirty = true;
+    renderClairEditor();
+    setClairEditorStatus('有未保存的更改');
+    const body = $('clair-editor-body');
+    body.scrollLeft = 0;
+    body.scrollTop = body.scrollHeight;
+    const titles = $('clair-editor-rows').querySelectorAll('[data-clair-title]');
+    titles[titles.length - 1]?.focus();
+  });
 }
 
 /** Quote one CSV field only when it needs it. */
@@ -21325,6 +22281,7 @@ async function importEventCsv(file) {
   try {
     const text = await file.text();
     const events = eventsFromCsv(text);
+    eventRequest++;
     state.eventTable = events;
     state.eventImported = true;
     renderImportedEventList();
@@ -21499,13 +22456,9 @@ function smoothImage(source, px) {
  *  which is exactly what the reader draws the box to decide. */
 function animationAspect() {
   if ($('anim-scope').value !== 'region') return 1;
-  // Animation frames still use a rectangular sky close-up, so keep the
-  // *effective* sky footprint's proportions: using the nominal box aspect
-  // stretched a corrected/3D selection into a different patch.
-  if (selectionCorrected()) {
-    return Math.max(1e-3, effectiveSelectionAspect());
-  }
-  return Math.max(1e-3, selectionAspect());
+  if (!selectionCorrected()) return Math.max(1e-3, selectionAspect());
+  const bounds = selectionEllipse() ? selectionEllipseSkyBounds() : correctedSkyBounds();
+  return Math.max(1e-3, bounds ? bounds.halfV / bounds.halfU : shapeAspect());
 }
 
 /** A frame whose *shorter* side is *shortPx*, in the given proportions. */
@@ -21670,10 +22623,8 @@ function updateAnimProcess() {
  *  frame's camera.  Widths travel as they are read on screen and are scaled to
  *  the frame by the server against its own font size, exactly as the still
  *  export does through `labelStyleFor()`. */
-function animationAnnotationsPayload() {
-  const box = $('anim-annotated');
-  if (!box || !box.checked) return { on: false };
-  const output = animationOutputSize();
+function animationAnnotationsPayload(on = $('anim-annotated').checked, output = animationOutputSize()) {
+  if (!on) return { on: false };
   const shortSide = Math.max(1, Math.min(output.width, output.height));
   const density = densitySettings();
   const scale = shortSide / 1000;
@@ -21703,7 +22654,9 @@ function animationAnnotationsPayload() {
     bold: $('text-bold').checked,
     outline_color: $('outline-color').value,
     outline_width: num('outline-width'),
-    outline_style: $('outline-style').value,
+    outline_style: $('label-outline').checked ? $('outline-style').value : 'none',
+    mountain_outlines: $('label-mountain-outline').checked,
+    linear_outlines: $('label-linear-outline').checked,
     uniform: !$('label-colour').checked,
     class_colors: CLASS_COLORS,
   };
@@ -21766,7 +22719,18 @@ function animationRequest() {
   const output = animationOutputSize();
   const train = trainPayload();
   const region = $('anim-scope').value === 'region' ? animationRegionPayload() : null;
+  const stamp = {
+    corner: $('anim-timestamp-corner').value,
+    margin_px: num('anim-timestamp-margin') ?? 16,
+    utc_offset_hours: Number($('tz').value) || 0,
+  };
   return {
+    observer_origin: $('anim-origin').value,
+    apparent_size: $('anim-apparent-size').checked,
+    save_frames: $('anim-save-frames').checked ? {
+      ...($('anim-frames-annotated').checked
+        ? { annotations: animationAnnotationsPayload(true, render), timestamp: stamp } : {}),
+    } : null,
     when: whenPayload(),
     start: localToUtc($('anim-start').value),
     end: localToUtc($('anim-end').value),
@@ -21790,13 +22754,7 @@ function animationRequest() {
     // still accepts the field and defaults it to 0, and the library still
     // implements the sub-pixel blur, so the capability stays available to
     // anything that asks for it directly -- the page just no longer offers it.
-    timestamp: $('anim-timestamp').checked ? {
-      corner: $('anim-timestamp-corner').value,
-      margin_px: num('anim-timestamp-margin') === null ? 16 : num('anim-timestamp-margin'),
-      // The zone the page is showing its own times in: the stamp has to agree
-      // with the boxes above it, not with the viewer's operating system.
-      utc_offset_hours: Number($('tz').value) || 0,
-    } : null,
+    timestamp: $('anim-timestamp').checked ? stamp : null,
     apply_processing: $('anim-process').checked,
     annotations: animationAnnotationsPayload(),
     telescope: train.telescope,
@@ -21890,6 +22848,7 @@ function updateAnimSpan() {
  *  bottom of the pane, where a reader looks before pressing the button.  They
  *  are refreshed together because they read the same controls. */
 function refreshAnimationPlan() {
+  $('anim-frames-annotated').disabled = !$('anim-save-frames').checked;
   updateAnimScale();
   updateAnimSpan();
 }
@@ -22110,7 +23069,7 @@ async function pollAnimation() {
     setAnimationProgress(partial && job.total ? done / job.total : 1,
       `${job.frames}/${job.total} 帧${partial ? '（已提前保存）' : '（100%）'}`, '完成');
     setStatus(partial ? '已保存已生成的帧，正在下载…' : '动画已生成，正在下载…');
-    downloadUrl(job.url, `moon-animation-${job.id}.mp4`);
+    downloadUrl(job.frames_url || job.url, `moon-animation-${job.id}.${job.frames_url ? 'zip' : 'mp4'}`);
     return;
   }
   if (job.state === 'cancelled') {
@@ -22135,22 +23094,20 @@ async function cancelAnimation() {
   setStatus('正在终止动画…', 'busy');
 }
 
-/** 模拟设置 / 数据源设置: one pane, two parameter pages. */
-function setSimTab(name) {
-  state.simTab = name === 'data' ? 'data' : 'settings';
-  for (const button of document.querySelectorAll('#sim-tabs .tab')) {
-    button.setAttribute('aria-pressed',
-      String(button.dataset.sim === state.simTab));
+const TRAIN_TOGGLE_FIELDS = { telescope: 'manual-train', camera: 'sel-locked', eyepiece: 'eyepiece-on' };
+
+function paintTrainTabs() {
+  for (const button of document.querySelectorAll('#train-tabs .tab')) {
+    const name = button.dataset.train;
+    button.setAttribute('aria-current', String(name === state.trainTab));
+    button.setAttribute('aria-pressed', String($(TRAIN_TOGGLE_FIELDS[name]).checked));
   }
-  $('sim-settings').hidden = state.simTab !== 'settings';
-  $('sim-data').hidden = state.simTab !== 'data';
 }
 
 function setTrainTab(name) {
   state.trainTab = ['camera', 'eyepiece'].includes(name) ? name : 'telescope';
-  for (const button of document.querySelectorAll('#train-tabs .tab')) {
-    button.setAttribute('aria-pressed', String(button.dataset.train === state.trainTab));
-  }
+  paintTrainTabs();
+  $('eyepiece-reset').hidden = state.trainTab !== 'eyepiece';
   $('train-telescope').hidden = state.trainTab !== 'telescope';
   $('train-camera').hidden = state.trainTab !== 'camera';
   $('train-eyepiece').hidden = state.trainTab !== 'eyepiece';
@@ -22289,9 +23246,15 @@ function setLabelControls(open) {
   const detail = $('annot-detail');
   const caret = $('label-more');
   if (!detail || !caret) return;
+  caret.textContent = '标注设置';
   detail.hidden = !open;
   caret.setAttribute('aria-expanded', String(!!open));
-  caret.textContent = open ? '▾' : '▸';
+  if (window.__MOON_WORKSPACE__) {
+    $('label-bar').hidden = !open;
+    caret.title = open ? '收起地貌标注设置' : '展开地貌标注设置';
+    caret.setAttribute('aria-label', caret.title);
+    return;
+  }
   caret.title = open ? '收起几何标注与外观设置，只留开关与搜索'
     : '展开几何标注与外观设置';
 }
@@ -22389,6 +23352,7 @@ function setMoonLanguage(language) {
   state.moonLang = language === 'en' ? 'en' : 'zh';
   const list = $('moon-info');
   if (list) list.classList.toggle('lang-en', state.moonLang === 'en');
+  document.querySelector('.workspace-lunar-body')?.classList.toggle('lang-en', state.moonLang === 'en');
   // The heading is the name of the block, not a row of it: it stays Chinese.
   const button = $('moon-lang');
   if (button) {
@@ -22483,6 +23447,33 @@ function setLeftHidden(hidden, width) {
 function leftIsHidden() {
   const layout = document.getElementById('layout');
   return !!(layout && layout.classList.contains('left-hidden'));
+}
+
+const RIGHT_SNAP_PX = 90;
+let rightWidthOpen = 294;
+
+function rightIsHidden() {
+  return $('layout').classList.contains('right-hidden');
+}
+
+function setRightHidden(hidden, width) {
+  const layout = $('layout');
+  const wasHidden = rightIsHidden();
+  const root = document.documentElement;
+  if (hidden) {
+    if (wasHidden) return;
+    rightWidthOpen = width || splitterStart(SPLITTERS.right);
+    layout.style.setProperty('--workspace-right-overlay-width', Math.round(rightWidthOpen) + 'px');
+  }
+  root.style.setProperty('--w-right', hidden ? '0px' : Math.round(width || rightWidthOpen) + 'px');
+  layout.classList.toggle('right-hidden', hidden);
+  if (hidden !== wasHidden) {
+    const bar = layout.querySelector('.splitter[data-target="right"]');
+    bar.title = hidden ? '点击展开事件预报栏' : '拖动调整右栏宽度，向右拉到底隐藏';
+    bar.setAttribute('aria-label', bar.title);
+    layout.dispatchEvent(new Event('workspace-right-column-change'));
+  }
+  fitAll();
 }
 
 /* ── hiding the right column's parameter pane ─────────────────────────────
@@ -22584,6 +23575,21 @@ function installSplitters() {
   for (const bar of document.querySelectorAll('.splitter')) {
     const spec = SPLITTERS[bar.dataset.target];
     if (!spec) continue;
+    const workspaceRight = spec === SPLITTERS.right && window.__MOON_WORKSPACE__;
+    if (workspaceRight) {
+      bar.tabIndex = 0;
+      bar.setAttribute('role', 'separator');
+      bar.setAttribute('aria-orientation', 'vertical');
+      bar.setAttribute('aria-controls', 'col-right');
+      bar.title = '拖动调整右栏宽度，向右拉到底隐藏';
+      bar.setAttribute('aria-label', bar.title);
+      bar.addEventListener('keydown', event => {
+        if (rightIsHidden() && (event.key === 'Enter' || event.key === ' ')) {
+          event.preventDefault();
+          setRightHidden(false);
+        }
+      });
+    }
     bar.addEventListener('pointerdown', (event) => {
       const startPos = spec.axis === 'x' ? event.clientX : event.clientY;
       const start = splitterStart(spec);
@@ -22597,6 +23603,12 @@ function installSplitters() {
         const delta = (pos - startPos) * spec.sign;
         if (Math.abs(pos - startPos) > 3) moved = true;
         const ceiling = splitterCeiling(spec);
+        if (workspaceRight) {
+          if (!moved) return;
+          if (start + delta < RIGHT_SNAP_PX) setRightHidden(true, start);
+          else setRightHidden(false, Math.max(spec.min, Math.min(ceiling, start + delta)));
+          return;
+        }
         let next = Math.max(spec.min, Math.min(ceiling, start + delta));
         if (spec.var === '--w-left' && next < LEFT_SNAP_PX) {
           setLeftHidden(true);
@@ -22620,10 +23632,16 @@ function installSplitters() {
         if (spec.var !== '--disk-w') clampDiskWidth();
         fitAll();
       };
-      const up = () => {
+      const up = (event) => {
         bar.classList.remove('dragging');
         bar.removeEventListener('pointermove', move);
         bar.removeEventListener('pointerup', up);
+        bar.removeEventListener('pointercancel', up);
+        if (event?.type === 'pointercancel') return;
+        if (workspaceRight && !moved && rightIsHidden()) {
+          setRightHidden(false);
+          return;
+        }
         // A press on the bar of a hidden column is a click, not a drag: it
         // brings the column back.
         if (!moved && spec.var === '--w-left' && leftIsHidden()) {
@@ -22640,6 +23658,7 @@ function installSplitters() {
       };
       bar.addEventListener('pointermove', move);
       bar.addEventListener('pointerup', up);
+      bar.addEventListener('pointercancel', up);
       event.preventDefault();
     });
   }
@@ -22703,7 +23722,7 @@ function centrePlacement() {
 }
 
 function fitDiskColumn() {
-  if (diskWidthTouched) return;
+  if (diskWidthTouched || window.__MOON_WORKSPACE__ === true) return;
   const root = document.documentElement;
   const view = document.querySelector('.view-disk');
   const body = $('body-disk');
@@ -22787,7 +23806,7 @@ function init() {
   for (const id of RESET_BUTTONS) {
     const button = $(id);
     if (!button) continue;
-    button.textContent = RESET_LABEL;
+    if (!button.classList.contains('workspace-icon')) button.textContent = RESET_LABEL;
     // The word is the button's whole content, so the title is what explains
     // *what* it resets; the accessible name follows the title.
     if (!button.getAttribute('aria-label')) {
@@ -22797,11 +23816,12 @@ function init() {
   // The instant now, written as the wall clock of the zone the field beside it
   // says: `getTimezoneOffset()` is the *browser's* idea of local time and has
   // no business deciding what the page's time zone field means.
-  $('when').value = wallClockNow();
+  writeWhenField(wallClockNow());
 
   bindOutputs();
   wireDoubleClickReset(RESETTABLE_SLIDERS);
-  wireResolutionPicker('preview-px', 'preview-preset');
+  wireCombinedResolution('preview-px', 'preview-preset');
+  wirePreviewResolutionEdit();
   // 采样 changes the picture, so it re-renders like a size change does.
   $('preview-samples').addEventListener('change', () => {
     setStatus(`采样改为 ${$('preview-samples').value}×，重新渲染月面…`, 'busy');
@@ -22819,11 +23839,11 @@ function init() {
   if ($('view-3d')) {
     $('view-3d').addEventListener('click', () => setView3d(!state.view3d));
   }
-  wireResolutionPicker('disk-px', 'disk-preset');
-  wireResolutionPicker('out-px', 'out-preset');
+  wireCombinedResolution('disk-px', 'disk-preset');
+  wireCombinedResolution('out-px', 'out-preset');
   // The animation's menu is the full disk's own table of steps, copied before
   // anything wires the pair up.
-  copyPresetOptions('disk-preset', 'anim-preset');
+  copyPresetOptions('out-preset', 'anim-preset');
   wireResolutionPicker('anim-px', 'anim-preset');
   $('anim-px').addEventListener('input', refreshAnimationPlan);
   // The animation's 物理分辨率 menu leads with 原生 and ends with 自定义; the
@@ -22848,6 +23868,7 @@ function init() {
       : '动画标注将逐帧重新排版');
   });
   updateDiskHdrControls();
+  updateDiskEclipseControls();
   applySensorType();
   applyLock();
   updateLockHint();
@@ -22859,6 +23880,18 @@ function init() {
   if (bootDefaults && typeof bootDefaults === 'object') {
     applySettings(bootDefaults);
   }
+  for (const id of ['when', 'tz', 'lat', 'lon']) {
+    for (const event of ['input', 'change', 'observation-time-changed']) {
+      $(id).addEventListener(event, refreshRecommendationForDate);
+    }
+  }
+  for (const [id, factor] of Object.entries({'live-minus': 0.8, 'live-plus': 1.25, 'live-fit': 0})) {
+    $(id).addEventListener('click', () => {
+      liveZoom = factor ? Math.max(0.4, Math.min(8, liveZoom * factor)) : 1;
+      $('live-zoom-value').textContent = Math.round(liveZoom * 100) + '%';
+      drawMagnifier();
+    });
+  }
   for (const name of ['input', 'change']) {
     $('when').addEventListener(name, () => { state.timeMode = 'manual'; });
   }
@@ -22869,7 +23902,7 @@ function init() {
   $('moon-lang').addEventListener('click', () => {
     setMoonLanguage(state.moonLang === 'en' ? 'zh' : 'en');
   });
-  loadLimits();
+  const limitsReady = loadLimits();
   loadEphemeris();
   // The landform index is 900 KB and 60 ms over loopback; fetching it while the
   // first render is still running is what makes the search box instant and puts
@@ -22886,7 +23919,6 @@ function init() {
   drawMagnifier();
   drawPhaseStrip();
   setTrainTab('telescope');
-  setSimTab(state.simTab || 'settings');
 
   views.disk.name = 'disk';
   views.disk.stage = STACK;      // the stack holds the Moon and its overlay
@@ -22910,8 +23942,15 @@ function init() {
       () => setZoom(name, views[name].zoom * 1.25));
     box.querySelector('[data-zoom-out]').addEventListener('click',
       () => setZoom(name, views[name].zoom / 1.25));
-    box.querySelector('[data-zoom-fit]').addEventListener('click',
-      () => { setZoom(name, 1); fitCanvas(views[name]); drawDisk(); });
+    box.querySelector('[data-zoom-fit]').addEventListener('click', () => {
+      if (name === 'disk') centreDisk(true);
+      else {
+        views[name].panX = views[name].panY = 0;
+        setZoom(name, 1);
+        fitCanvas(views[name]);
+      }
+      drawDisk();
+    });
   }
   // Wheel zooms whichever picture the pointer is over; dragging pans.  On the
   // Moon a plain drag edits the selection, so panning there uses shift or the
@@ -22921,7 +23960,7 @@ function init() {
     if (!body) continue;
     body.addEventListener('wheel', (event) => {
       if (event.target && event.target.closest
-          && event.target.closest('.disk-bottom-hud, .selection-inputs')) {
+          && event.target.closest('.disk-bottom-hud, .selection-inputs, .workspace-pointer-tools')) {
         return;
       }
       if (state.view3d && name === 'disk') {
@@ -22944,7 +23983,7 @@ function init() {
         const halfW = stageRect.width / 2;
         const halfH = stageRect.height / 2;
         const z1 = view.zoom;
-        const z2 = Math.max(DISK_MIN_ZOOM, Math.min(MAX_ZOOM, z1 * factor));
+        const z2 = clampZoom(name, z1 * factor);
         if (z2 !== z1) {
           const imageX = halfW + (cx - halfW - view.panX) / z1;
           const imageY = halfH + (cy - halfH - view.panY) / z1;
@@ -22996,7 +24035,9 @@ function init() {
   }
   installSplitters();
 
-  $('refresh').addEventListener('click', refreshDisk);
+  $('refresh').addEventListener('click', () => {
+    if (!stopDiskRender()) void refreshDisk();
+  });
   $('generate').addEventListener('click', async () => {
     if (state.renderAbort) {
       // Aborting the fetch only stops the waiting; the server has to be told as
@@ -23016,6 +24057,7 @@ function init() {
     if (state.renderId) renderOutput(); else generate();
   });
   $('annotate').addEventListener('click', toggleLabels);
+  wireMeasureChart();
   // The whole appearance row folds away behind one button: the switch is what
   // is used every time, the ten controls behind it are not.
   $('label-more').addEventListener('click', () => {
@@ -23066,6 +24108,19 @@ function init() {
   if ($('mesh-scope')) {
     $('mesh-scope').addEventListener('change', updateMeshPlan);
   }
+  syncMeshPhotoPresets();
+  const photoPreset = $('mesh-photo-kmpx-preset');
+  photoPreset.addEventListener('change', () => {
+    $('mesh-photo-km').hidden = photoPreset.value !== 'custom';
+  });
+  $('mesh-photo-glb').addEventListener('click', () => exportPhotoModel('glb'));
+  $('mesh-photo-blend').addEventListener('click', () => exportPhotoModel('blend'));
+  const meshPhotoFiles = $('mesh-photo-files');
+  $('mesh-photo-import').addEventListener('click', () => meshPhotoFiles.click());
+  meshPhotoFiles.addEventListener('change', () => {
+    importMeshPhotoFiles(meshPhotoFiles.files);
+    meshPhotoFiles.value = '';
+  });
   for (const id of ['mesh-size-mm', 'mesh-base-km', 'mesh-vertical',
                     'mesh-resolution', 'mesh-moon-size-mm',
                     'mesh-moon-resolution']) {
@@ -23096,9 +24151,10 @@ function init() {
   ellipseModeWasOn = !!($('mesh-ellipse') && $('mesh-ellipse').checked);
   setProcImageTab('imaging');
   buildEventKinds();
-  if ($('clair-refresh')) {
-    $('clair-refresh').addEventListener('click', () => loadClairMenu(true));
-  }
+  $('events-refresh')?.addEventListener('click', async () => {
+    await loadClairMenu(true);
+    await loadEvents();
+  });
   loadClairMenu();
   for (const id of ['events-start', 'events-end']) {
     const field = $(id);
@@ -23120,8 +24176,12 @@ function init() {
   // control in this pane that did nothing when it was pressed -- the parameters
   // under it did, which is how a switch can look broken and its sliders look
   // fine at the same time.
-  for (const id of ['eyepiece-on', 'eyepiece-falloff', 'eyepiece-vignette',
-                    'eyepiece-distortion', 'eyepiece-mask']) {
+  $('eyepiece-reset').addEventListener('click', () => {
+    resetFields(EYEPIECE_FIELDS.filter(id => id !== 'eyepiece-on'));
+    $('eyepiece-on').dispatchEvent(new Event('change'));
+    setStatus('目镜参数已复位');
+  });
+  for (const id of EYEPIECE_FIELDS) {
     const field = $(id);
     if (field) {
       field.addEventListener('change', () => {
@@ -23298,16 +24358,6 @@ function init() {
   }
   // 重新构建金字塔: move the whole-disk base to the selected product.
   $('terrain-rebuild').addEventListener('click', () => { startTerrainRebuild(); });
-  // 时间微调：八个步长按钮加中间的「同步设备时间」，都在观测信息里。最粗的一档
-  // 是一周：月相一个月走一圈，"把同一相位往前挪一周"比"挪一个月"更接近读者
-  // 真正想做的事（后者几乎总是让月相回到原样）。
-  for (const id of ['nudge-back-week', 'nudge-back-day', 'nudge-back-hour',
-                    'nudge-back-minute', 'nudge-fwd-minute', 'nudge-fwd-hour',
-                    'nudge-fwd-day', 'nudge-fwd-week']) {
-    const button = $(id);
-    if (!button) continue;
-    button.addEventListener('click', () => nudgeTime(button.dataset.nudge));
-  }
   $('sync-now').addEventListener('click', syncDeviceTime);
   // 时区显示符号：输入框是 text，所以 ↑↓ 要自己接回来；规整（补符号、取整、夹取）
   // 由下面那条 change 处理，免得两处各写一遍。
@@ -23335,6 +24385,7 @@ function init() {
   syncEventVisibleButtons();
   $('event-window-close').addEventListener('click', closeEventWindow);
   wireEventWindow();
+  wireClairEditor();
   $('event-window-export').addEventListener('click', exportEventCsv);
   $('event-window-import').addEventListener('change', (event) => {
     const file = event.target.files && event.target.files[0];
@@ -23357,7 +24408,7 @@ function init() {
   // 生成动画's own fields: everything that changes the frame's size, its shape
   // or the length of the run says so straight away, before anything is pressed.
   for (const id of ['anim-start', 'anim-end', 'anim-step', 'anim-step-custom',
-                    'anim-step-unit', 'anim-fps', 'anim-ref', 'anim-scope',
+                    'anim-step-unit', 'anim-fps', 'anim-ref', 'anim-scope', 'anim-save-frames',
                     'anim-samples']) {
     const field = $(id);
     if (!field) continue;
@@ -23365,32 +24416,27 @@ function init() {
     field.addEventListener('change', refreshAnimationPlan);
   }
   $('anim-step').addEventListener('change', syncAnimationStepField);
-  $('disk-px').addEventListener('input', updateDiskScale);
-  $('disk-px').addEventListener('change', () => {
-    const px = diskPixels();
-    $('disk-px').value = String(px);
+  $('disk-px').addEventListener('input', () => {
+    $('disk-preset').value = '';
     updateDiskScale();
-    setStatus(`保存分辨率 ${px}×${px} px，点「保存图像」时才开始渲染`);
   });
   // The full disk's earthshine is a checkbox now: ticked = the whole picture,
   // unticked = the sunlit half only.  Either way the render is a different
   // exposure, so the cached export is a different file.
   $('disk-earthshine').addEventListener('change', () => {
-    setStatus($('disk-earthshine').checked
-      ? '保存整月面将输出完整画面（阳光 + 地照，各自单独曝光）'
-      : '保存整月面只输出阳光分量（按它自己的范围单独曝光）');
+    if (state.diskGenerateBusy) {
+      state.diskEarthshinePending = true;
+      return;
+    }
+    refreshDiskLighting();
   });
+  wireResultScale();
   // Pixels and plate scale are two views of one number, so each keeps the
   // other, and both keep the ground kilometres, up to date.
   // The save pixel counts describe the file, not the render, so editing them
   // rescales nothing but the file and never re-runs the ray march.
   // 长边/短边 says which side the number is about; the other side follows the
   // selection's aspect, which is why there is no second field.
-  $('out-px').addEventListener('change', () => {
-    $('out-px').value = String(num('out-px') === null
-      ? outputPixels().width : clampPx(num('out-px'), 64, LIMITS.output_px));
-    updateSaveInfo();
-  });
   $('out-ref').addEventListener('change', updateSaveInfo);
   // The resolution *does* describe the render, so it re-renders.
   for (const id of ['out-kmpx']) {
@@ -23416,11 +24462,12 @@ function init() {
     const value = select.value;
     if (value === 'custom') {
       field.hidden = false;
-      if (field.focus) field.focus();
+      syncResultScale();
+      if (field.getClientRects?.().length) field.focus();
       return;
     }
     field.hidden = true;
-    const km = value === 'disk' ? diskKmPerPixel(previewPixels()) : Number(value);
+    const km = value === 'disk' ? diskKmPerPixel() : Number(value);
     if (!Number.isFinite(km) || km <= 0) return;
     field.value = km.toFixed(4);
     if (value === 'disk') {
@@ -23453,7 +24500,8 @@ function init() {
     const known = km === null ? null : String(Number(km.toFixed(4)));
     const option = known && [...select.options].find((entry) => entry.value === known);
     select.value = option ? known : 'custom';
-    if (!option) $('out-kmpx').hidden = false;
+    $('out-kmpx').hidden = !!option;
+    syncResultScale();
   });
   // Earthshine is a property of the *light*, so changing it changes the frame:
   // the same instant rendered with the Earth switched off is a different sky.
@@ -23693,9 +24741,24 @@ function init() {
       : '已关闭针对选框标注');
   });
   $('manual-clear').addEventListener('click', clearManualMarks);
-  $('preview-px').addEventListener('change', () => {
-    $('preview-px').value = String(previewPixels());
-    setStatus('预览分辨率已改，点「更新月面」重渲染');
+  $('temporary-clear').addEventListener('click', () => setTemporaryMark(null));
+  for (const id of ['label-terminator-priority', 'terminator-min', 'terminator-max']) {
+    $(id).addEventListener('change', () => {
+      syncTerminatorTargets();
+      if ($('label-terminator-priority').checked) {
+        if (!terminatorDiameters()) {
+          setStatus('请输入有效的地貌直径范围', 'error');
+          return;
+        }
+        ensureLabelsOn();
+      }
+      refreshLabelPlans();
+    });
+  }
+  $('terminator-targets').addEventListener('change', (event) => {
+    if (event.target.value === '') return;
+    const target = state.labels.disk?.terminator_targets?.[Number(event.target.value)];
+    if (target) selectFeature(target);
   });
   // Colours, stroke and line style are client-side: the plan carries the
   // geometry, so a restyle is a redraw, never a round trip.
@@ -23861,7 +24924,7 @@ function init() {
     autoRefresh();
     setStatus(`时区已改为 UTC${offset >= 0 ? '+' : ''}${offset}，重新渲染`);
   });
-  for (const id of ['when', 'lat', 'lon', 'preview-px']) {
+  for (const id of ['when', 'lat', 'lon']) {
     const element = $(id);
     if (!element) continue;
     element.addEventListener('change', () => {
@@ -23893,13 +24956,8 @@ function init() {
   $('viewpoint').addEventListener('click', () => {
     const far = $('viewpoint').getAttribute('aria-pressed') !== 'true';
     $('viewpoint').setAttribute('aria-pressed', String(far));
-    state.diskExport = null;
     state.regionInfo = null;
-    autoRefresh();
-    setStatus(far
-      ? '已切到月背视角（假想地心）：观测地点不参与视角，重新渲染…'
-      : '已切回地球视角（近地侧），重新渲染…');
-    drawDisk();
+    refreshDisk();
   });
   for (const id of ['aperture', 'focal-ratio', 'focal-length', 'barlow', 'back-focus',
                     'obstruction', 'sensor-w', 'sensor-h', 'pixel-um',
@@ -24030,6 +25088,22 @@ function init() {
     element.addEventListener('click', () => fillPsfAuto(element, key));
   }
 
+  $('eclipse-photo-strength').addEventListener('input', updateDiskEclipseControls);
+  for (const id of ['eclipse-photo-hdr', 'eclipse-photo-strength']) {
+    $(id).addEventListener('change', () => {
+      updateDiskEclipseControls();
+      if (!diskEclipsePhotoRequest()) return;
+      if ($('auto-refresh').checked) {
+        clearTimeout(autoRefresh.timer);
+        autoRefresh.timer = setTimeout(() => {
+          const replay = diskEclipsePhotoRequest();
+          if (replay) refreshDiskLighting({ replay });
+        }, 400);
+      }
+      if (state.renderId) setStatus('月食HDR 已改，请点「更新模拟」');
+    });
+  }
+
   // Output size and selection change what has to be ray-marched.
   for (const id of ['out-px', 'out-ref', 'out-samples',
                     'surface-texture', 'terrain-denoise']) {
@@ -24066,14 +25140,21 @@ function init() {
   for (const button of document.querySelectorAll('#result-tabs .tab')) {
     button.addEventListener('click', () => {
       setResultTab(button.dataset.tab);
-      setStatus(button.dataset.tab === 'proc' ? '后期成片' : '几何模拟');
+      setStatus(button.dataset.tab === 'proc' ? '后期处理' : '几何模拟');
     });
   }
   for (const button of document.querySelectorAll('#train-tabs .tab')) {
-    button.addEventListener('click', () => setTrainTab(button.dataset.train));
-  }
-  for (const button of document.querySelectorAll('#sim-tabs .tab')) {
-    button.addEventListener('click', () => setSimTab(button.dataset.sim));
+    button.addEventListener('click', () => {
+      const name = button.dataset.train;
+      if (name !== state.trainTab) {
+        setTrainTab(name);
+        return;
+      }
+      const input = $(TRAIN_TOGGLE_FIELDS[name]);
+      input.checked = !input.checked;
+      input.dispatchEvent(new Event('change'));
+      paintTrainTabs();
+    });
   }
   // 天空位置示意图: the door, the window, and the controls inside it.
   $('sky-open').addEventListener('click', openSky);
@@ -24089,9 +25170,6 @@ function init() {
   $('sky-from-main').addEventListener('click', () => {
     skyFieldsFromMain();
     refreshSky();
-  });
-  $('sky-nudge-toggle').addEventListener('click', () => {
-    setSkyNudgeOpen(!state.skyNudgeOpen);
   });
   $('sky-reset').addEventListener('click', () => {
     state.skyView = null;
@@ -24144,8 +25222,21 @@ function init() {
   document.addEventListener('pointermove', skyPointerMove);
   document.addEventListener('pointerup', skyPointerUp);
   document.addEventListener('keydown', (event) => {
+    if (event.code === 'Space' && !event.defaultPrevented && !event.altKey
+        && !event.ctrlKey && !event.metaKey
+        && (!event.target?.closest || !event.target.closest(
+          'input, textarea, select, button, a, summary, [contenteditable], [role="button"], [role="dialog"]'))
+        && $('disk-generate-modal').hidden && $('event-window-backdrop').hidden
+        && $('clair-editor-backdrop').hidden
+        && !state.curveOpen && !state.skyOpen && !state.experimentOpen
+        && $('calculator-backdrop').hidden) {
+      event.preventDefault();
+      centreDisk();
+      return;
+    }
     if (event.key !== 'Escape') return;
-    if (state.curveOpen) closeCurve();
+    if (!$('calculator-backdrop').hidden) setCalculatorOpen(false);
+    else if (state.curveOpen) closeCurve();
     else if (state.skyOpen) closeSky();
     else if (state.nakedEyeOpen) closeNakedEye();
     else if (state.experimentOpen) closeExperiment();
@@ -24153,7 +25244,9 @@ function init() {
   // 曲线图: the door, the window and its chart modes.
   $('curve-open').addEventListener('click', openCurve);
   $('curve-close').addEventListener('click', closeCurve);
-  $('experiment-open').addEventListener('click', openExperiment);
+  $('experiment-open').addEventListener('click', event => {
+    openExperiment(window.__MOON_WORKSPACE__ ? 'naked' : state.experimentTab, event.currentTarget);
+  });
   $('experiment-close').addEventListener('click', closeExperiment);
   $('experiment-head').addEventListener('pointerdown', experimentHeadDown);
   for (const handle of document.querySelectorAll('#experiment-window .sky-resize')) {
@@ -24207,7 +25300,7 @@ function init() {
       if (event.key === 'Enter') filterExperiment();
     });
   }
-  for (const name of ['sun', 'calc', 'birthday', 'naked']) {
+  for (const name of ['sun', 'birthday', 'naked']) {
     $('experiment-tab-' + name).addEventListener('click',
       () => setExperimentTab(name));
   }
@@ -24250,33 +25343,38 @@ function init() {
   document.addEventListener('mousemove', birthdaySplitMove);
   document.addEventListener('mouseup', () => { state.birthdaySplitDrag = null; });
   $('calc-info-run').addEventListener('click', calculateCalculatorQuery);
-  $('calc-from-main').addEventListener('click', syncCalculatorFromMain);
-  $('calc-to-main').addEventListener('click', syncCalculatorTimeToMain);
+  $('calculator-open').addEventListener('click', () => setCalculatorOpen(true));
+  $('calculator-close').addEventListener('click', () => setCalculatorOpen(false));
+  $('calculator-backdrop').addEventListener('click', (event) => {
+    if (event.target === event.currentTarget) setCalculatorOpen(false);
+  });
+  $('lab-light-on').addEventListener('change', (event) => {
+    $('lab-light-direction').disabled = !event.target.checked;
+    $('lab-light-altitude').disabled = !event.target.checked;
+  });
+  $('lab-light-region').addEventListener('click', applyLabLight);
+  $('calc-landform').addEventListener('toggle', (event) => {
+    if (event.target.open) initLandformWindow();
+  });
+  $('calc-landform-name').addEventListener('input', () => {
+    $('calc-mark').value = '';
+    syncLandformMark();
+    fillLandformWindowOptions();
+  });
+  $('calc-landform-run').addEventListener('click', calculateLandformWindow);
   $('calc-mark').addEventListener('change', () => {
-    const id = Number($('calc-mark').value);
-    const mark = state.manualMarks.find((item) => item.id === id);
-    const readout = $('calc-mark-coord');
-    if (!readout) return;
-    readout.hidden = !mark;
-    readout.textContent = mark
-      ? `月面点 ${coordText(mark.lon, mark.lat)}` : '';
+    if (landformMark()) $('calc-landform-name').value = '';
+    $('calc-mark-diameter').value = '';
+    syncLandformMark();
   });
   for (const id of ['calc-scope', 'calc-target', 'calc-mode',
                     'calc-span-unit']) {
     $(id).addEventListener('change', syncCalculatorControls);
   }
   $('calc-span-value').addEventListener('change', syncCalculatorControls);
-  $('calc-splitter').addEventListener('pointerdown', calculatorSplitStart);
-  document.addEventListener('pointermove', calculatorSplitMove);
-  document.addEventListener('pointerup', calculatorSplitEnd);
-  $('experiment-step-toggle').addEventListener('click', () => {
-    state.experimentStepOpen = !state.experimentStepOpen;
-    $('experiment-step-wrap').hidden = !state.experimentStepOpen;
-    $('experiment-step-toggle').setAttribute('aria-expanded',
-      String(state.experimentStepOpen));
-  });
   $('experiment-range-toggle').addEventListener('click', () => {
     state.experimentRangeOpen = !state.experimentRangeOpen;
+    $('experiment-range-bar').hidden = !state.experimentRangeOpen;
     $('experiment-range').hidden = !state.experimentRangeOpen;
     $('experiment-range-toggle').setAttribute('aria-expanded',
       String(state.experimentRangeOpen));
@@ -24324,7 +25422,6 @@ function init() {
     state.curveAnimation.cursor = 0;
     drawCurve();
   });
-  $('curve-nudge-toggle').addEventListener('click', curveToggleNudge);
   $('curve-auto-limits').addEventListener('click', curveResetView);
   $('curve-apply-limits').addEventListener('click', curveApplyLimits);
   $('curve-add-text').addEventListener('click', curveAddTextBox);
@@ -24504,7 +25601,7 @@ function init() {
   $('parallel').addEventListener('change', () => {
     const value = num('parallel');
     setStatus(value === null
-      ? '并行数：自动（全部核心），下一次渲染生效'
+      ? '并行数：均衡自动，下一次渲染生效'
       : `并行数：${Math.round(value)}，下一次渲染生效`);
   });
 
@@ -24528,7 +25625,7 @@ function init() {
     }
   });
   if (window.ResizeObserver) {
-    const observer = new ResizeObserver(() => fitAll());
+    const observer = new ResizeObserver(() => requestAnimationFrame(fitAll));
     for (const name of Object.keys(views)) {
       if (views[name].body) observer.observe(views[name].body);
     }
@@ -24548,7 +25645,7 @@ function init() {
   // screen from the start, so an empty one reads as "no events this year".
   fillEventRange();
   loadEvents();
-  refreshDisk();
+  void limitsReady.then(refreshDisk);
 }
 
 /** Anything that escapes a handler lands here rather than in a console nobody

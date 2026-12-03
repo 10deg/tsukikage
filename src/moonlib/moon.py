@@ -29,6 +29,7 @@ from .frames import (
     angular_separation,
     apparent_radec,
     az_el,
+    lunar_fixed_frame,
     observer_j2000,
     surface_intercept,
     vector_to_spherical,
@@ -65,13 +66,14 @@ __all__ = [
 
 _ECLIPTIC = "ECLIPJ2000"
 _INERTIAL = "J2000"
-_MOON_FRAME = "IAU_MOON"
 
 
 # ---------------------------------------------------------------------------
 # building blocks
 # ---------------------------------------------------------------------------
-def libration_angles(et: float, *, apparent: bool = False) -> Libration:
+def libration_angles(
+    et: float, *, apparent: bool = False, frame: Optional[str] = None
+) -> Libration:
     """Selenographic geometry of the sub-Earth and sub-solar points.
 
     Parameters
@@ -81,15 +83,24 @@ def libration_angles(et: float, *, apparent: bool = False) -> Libration:
     apparent
         When True the sub-Earth direction is light-time and aberration
         corrected.  Defaults to False, i.e. the *geometric* sub-Earth point —
-        the conventional definition (the intersection of the Moon–Earth line
-        with the surface).  The two differ by at most ~11″.
+        the intersection of the Moon–Earth line with the surface.
+    frame
+        Defaults to ``MOON_ME`` over the lunar orientation coverage, and
+        ``IAU_MOON`` outside it. Pass a frame explicitly to override this.
     """
     abcorr = "LT+S" if apparent else "NONE"
+    if frame is None:
+        frame = lunar_fixed_frame(et)
+        if apparent and frame == "MOON_ME":
+            # subpnt evaluates the lunar orientation at the surface emission
+            # epoch. The centre light time bounds that lookback.
+            _, light_time = spice.spkpos("MOON", et, _INERTIAL, "LT", "EARTH")
+            frame = lunar_fixed_frame(et, earliest_et=et - light_time)
     sub_earth = vector_to_spherical(
-        surface_intercept("EARTH", et, frame=_MOON_FRAME, abcorr=abcorr)
+        surface_intercept("EARTH", et, frame=frame, abcorr=abcorr)
     )
     sub_solar = vector_to_spherical(
-        surface_intercept("SUN", et, frame=_MOON_FRAME, abcorr="NONE")
+        surface_intercept("SUN", et, frame=frame, abcorr="NONE")
     )
     return Libration(
         sub_earth_lat_deg=sub_earth.lat_deg,
@@ -152,18 +163,17 @@ def angular_separation_to_sun_deg(et: float, observer: Observer) -> float:
     return elongation_deg(et, observer)
 
 
-def _build_phase(et: float, observer: Observer) -> MoonPhase:
+def _build_phase(et: float, observer: Observer, elongation: float) -> MoonPhase:
     geo_angle = geocentric_phase_angle_deg(et)
     topo_angle = topocentric_phase_angle_deg(et, observer)
     age = moon_age(et)
 
-    elong = elongation_deg(et, observer)
     # Visual age: the illuminated fraction grows from new to full while the
     # Moon is east of the Sun, and shrinks from full back to new while it is
     # west of it.  Mapping elongation onto [0, 29.53) therefore tracks what an
     # observer sees, independently of the ecliptic-longitude age above.
     waxing = ecliptic_longitude_difference_deg(et) >= 0.0
-    fraction = elong / 360.0
+    fraction = elongation / 360.0
     visual_age = (
         fraction * SYNODIC_MONTH_DAYS
         if waxing
@@ -230,25 +240,26 @@ def moon_state(observer: Optional[Observer] = None, when=None) -> MoonState:
 
     # -- apparent sky position --------------------------------------------
     radec = apparent_radec("MOON", et, observer)
-    _, light_time = spice.spkpos("MOON", et, _INERTIAL, "LT+S", "EARTH")
+    elongation = elongation_deg(et, observer)
 
     moon_horizontal = az_el("MOON", et, observer)
     sun_horizontal = az_el("SUN", et, observer)
 
     # -- surface geometry --------------------------------------------------
+    frame = lunar_fixed_frame(et)
     sub_earth_point = surface_intercept(
-        "EARTH", et, frame=_MOON_FRAME, abcorr="NONE"
+        "EARTH", et, frame=frame, abcorr="NONE"
     )
     _, _, surface_phase, incidence, emission = spice.ilumin(
-        "ELLIPSOID", "MOON", et, _MOON_FRAME, "NONE", "EARTH", sub_earth_point
+        "ELLIPSOID", "MOON", et, frame, "NONE", "EARTH", sub_earth_point
     )
 
     return MoonState(
         when_utc=to_utc(et),
         et=float(et),
         observer=observer,
-        phase=_build_phase(et, observer),
-        libration=libration_angles(et),
+        phase=_build_phase(et, observer, elongation),
+        libration=libration_angles(et, frame=frame),
         orbit=orbit_elements(et),
         surface=SurfaceIllumination(
             incidence_deg=math.degrees(float(incidence)),
@@ -263,11 +274,11 @@ def moon_state(observer: Optional[Observer] = None, when=None) -> MoonState:
         dec_deg=radec.dec_deg,
         azimuth_deg=moon_horizontal.azimuth_deg,
         elevation_deg=moon_horizontal.elevation_deg,
-        elongation_deg=elongation_deg(et, observer),
+        elongation_deg=elongation,
         sun_azimuth_deg=sun_horizontal.azimuth_deg,
         sun_elevation_deg=sun_horizontal.elevation_deg,
         velocity_kms=velocity_kms,
-        light_time_s=float(light_time),
+        light_time_s=radec.light_time_s,
         moon_radius_km=constants.moon_radius_km,
     )
 

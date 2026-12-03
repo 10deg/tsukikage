@@ -26,7 +26,7 @@ from .errors import MoonlibError
 from .illumination import scan_geometry
 from .moon import libration_angles, moon_state
 from .observer import Observer
-from .phases import moon_age
+from .phases import ecliptic_longitude_difference_deg, moon_age, phase_crossings
 from .timeutil import to_et, to_utc, utc_now
 
 __all__ = [
@@ -37,7 +37,8 @@ __all__ = [
 ]
 
 CALCULATOR_DIRECTIONS = ("previous", "next", "past", "future")
-CALCULATOR_TARGETS = ("age", "illumination", "libration", "shadow", "altitude")
+CALCULATOR_TARGETS = ("age", "illumination", "libration", "shadow", "altitude",
+                      "phase_libration", "phase_altitude")
 CALCULATOR_MODES = ("same", "similar", "highest", "lowest")
 
 #: The fixed "same" tolerances.  The page disables the error field for 相同,
@@ -378,6 +379,18 @@ def _collect_candidates(
     """Candidate instants for one window, before visibility is considered."""
     if target == "age":
         return _age_candidates(start, end, reference["age"])
+    if target in ("phase_libration", "phase_altitude"):
+        times = phase_crossings((start, end), reference["phase_deg"])
+        if target == "phase_altitude":
+            return times
+        assert error is not None
+        found = []
+        for et in times:
+            angles = libration_angles(et)
+            if (abs(_wrap360(angles.libration_lon_deg - reference["libration_lon"])) <= error
+                    and abs(angles.libration_lat_deg - reference["libration_lat"]) <= error):
+                found.append(et)
+        return found
     times = _grid(start, end)
     if times.size < 2:
         return []
@@ -506,12 +519,15 @@ def _reference_values(observer: Observer, et: float) -> Dict[str, float]:
 
 
 def _query_allowed(direction: str, target: str, mode: str) -> None:
+    if target == "phase_altitude" and direction in ("previous", "next"):
+        raise MoonlibError("同相位高度检索需要设定过去或未来的时间段。")
     if direction in ("previous", "next"):
         allowed = {
             "age": ("same",),
             "illumination": ("same",),
             "shadow": ("same",),
             "libration": ("similar",),
+            "phase_libration": ("similar",),
             "altitude": ("highest",),
         }[target]
     else:
@@ -520,6 +536,8 @@ def _query_allowed(direction: str, target: str, mode: str) -> None:
             "illumination": ("same",),
             "shadow": ("same",),
             "libration": ("similar",),
+            "phase_libration": ("similar",),
+            "phase_altitude": ("highest", "lowest"),
             "altitude": ("highest", "lowest"),
         }[target]
     if mode not in allowed:
@@ -538,6 +556,7 @@ def search_conditions(
     span_value: Optional[float] = None,
     span_unit: str = "month",
     error: Optional[float] = None,
+    phase_deg: Optional[float] = None,
     max_results: int = 200,
 ) -> Dict[str, Any]:
     """Find instants satisfying one calculator sentence.
@@ -561,6 +580,16 @@ def search_conditions(
     site = Observer.from_value(observer)
     reference_et = to_et(when if when is not None else utc_now())
     reference = _reference_values(site, reference_et)
+    if target == "phase_libration":
+        try:
+            requested_phase = float(phase_deg)
+        except (TypeError, ValueError) as error:
+            raise MoonlibError("请指定 0–360° 的月相角度。") from error
+        if not 0.0 <= requested_phase <= 360.0:
+            raise MoonlibError("请指定 0–360° 的月相角度。")
+        reference["phase_deg"] = requested_phase % 360.0
+    if target == "phase_altitude":
+        reference["phase_deg"] = ecliptic_longitude_difference_deg(reference_et) % 360.0
     limit = int(max(1, min(500, max_results)))
 
     if mode == "similar":
@@ -606,7 +635,7 @@ def search_conditions(
         return sorted(et for et in found if abs(et - reference_et) > 60.0)
 
     def choose(candidates: Sequence[float]) -> List[float]:
-        if altitude_query:
+        if altitude_query or target == "phase_altitude":
             if direction == "previous":
                 candidates = [et for et in candidates if et < reference_et]
             elif direction == "next":
@@ -648,7 +677,7 @@ def search_conditions(
 
     fallback = False
     outside = False
-    if not selected and direction in ("past", "future"):
+    if not selected and direction in ("past", "future") and target != "phase_altitude":
         # "若时间段内没有，则显示时间段外的下一次可见事件": continue forward
         # for up to one year, and keep only an instant the Moon is above the
         # horizon at.
@@ -672,6 +701,9 @@ def search_conditions(
             fallback = True
 
     rows = [_row(site, et, outside=outside) for et in selected]
+    if "phase_deg" in reference:
+        for row in rows:
+            row["phase_deg"] = reference["phase_deg"]
     rows.sort(key=lambda row: row["when_utc"])
     truncated = len(rows) > limit
     rows = rows[:limit]
@@ -688,6 +720,7 @@ def search_conditions(
             "span_value": span_value,
             "span_unit": span_unit,
             "error": error,
+            **({"phase_deg": reference["phase_deg"]} if "phase_deg" in reference else {}),
         },
         "items": rows,
         "fallback": bool(fallback),

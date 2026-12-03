@@ -1487,6 +1487,7 @@ def process_photograph(
     offset: float = 0.0,
     gamma: float = 1.0,
     tone: str = "srgb",
+    eclipse_hdr_strength: float = 0.0,
     rotation_deg: float = 0.0,
     mirror: str = "none",
     noise_photons: Optional[float] = None,
@@ -1543,6 +1544,8 @@ def process_photograph(
     saturation, contrast, brightness, gain, offset, gamma
         Display controls, documented at :func:`finish_image`.  A monochrome
         camera forces ``saturation`` to zero.
+    eclipse_hdr_strength
+        Mix of the eclipse photographic curve after optical and sensor processing.
 
     Notes
     -----
@@ -1617,7 +1620,8 @@ def process_photograph(
                 strength=sharpen_strength,
             )
     display = apply_tone_mapping(
-        total, tone=tone, auto_exposure=False, exposure_ev=0.0
+        total, tone=tone, auto_exposure=False, exposure_ev=0.0,
+        eclipse_hdr_strength=eclipse_hdr_strength,
     )
     return finish_image(
         display,

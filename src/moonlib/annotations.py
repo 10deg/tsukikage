@@ -48,11 +48,12 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Iterato
 import numpy as np
 
 from .config import package_data_dir
-from .outlines import outline_for
+from .outlines import line_parts, outline_for
 from .errors import MoonlibError, TargetDataError
 from .features import load_features, load_priority_features
 from .instrument import ARCSEC_PER_RADIAN
 from .models import MoonRenderSettings, MoonView, SurfaceFeature
+from .observing import observing_solar_altitudes
 from .moonview import _camera_basis, _rolled_basis, _target_vector
 from .terrain import MOON_REFERENCE_RADIUS_KM, MoonTerrain
 
@@ -177,7 +178,7 @@ CLASS_LABELS: Dict[str, Tuple[str, str]] = {
     "promontorium": ("海角", "Promontorium"),
     "statio": ("着陆点", "Statio"),
     "dome": ("穹丘", "Dome"),
-    "pit": ("Lunar pits", "Lunar pit"),
+    "pit": ("坑洞", "Lunar pit"),
     "pyroclastic": ("火成碎屑", "Pyroclastic"),
     "imp": ("不规则月海斑块", "Irregular mare patch"),
     "impact": ("撞击闪光", "NELIOTA impact"),
@@ -307,7 +308,7 @@ _SEA_CLASSES = frozenset({"mare", "lacus", "sinus", "palus"})
 
 #: The landing-site class.  Its *IAU* members are exempt from the label budget
 #: *and* from the minimum-radius filter: every one of them in the frame is named
-#: at every density.
+#: at every positive density.
 #:
 #: A landing site is a few kilometres across, so on a full disk it loses the
 #: size ranking to every mare and every lettered crater; at the densities a
@@ -937,6 +938,40 @@ def disk_frame(
     )
 
 
+@dataclass(frozen=True)
+class GroundFrameProjection(FrameProjection):
+    """Frame resampled onto the selection's local plane in kilometres."""
+
+    ground: Optional[Dict[str, Any]] = None
+
+    def _project(self, normal: np.ndarray, radius: Any) -> Dict[str, np.ndarray]:
+        ground = self.ground
+        if ground is None:
+            return super()._project(normal, radius)
+        x0, x1, y0, y1 = ground["bounds_km"]
+        point = normal * ground["radius_km"]
+        x = np.einsum("...i,i->...", point, ground["u"])
+        y = np.einsum("...i,i->...", point, ground["v"])
+        scale = ground["km_per_pixel"]
+        facing = np.einsum("...i,i->...", normal, self.origin) > ground["radius_km"]
+        facing &= np.einsum("...i,i->...", normal, ground["up"]) > 0
+        if ground["ellipse"]:
+            facing &= ((2 * x - x0 - x1) / (x1 - x0)) ** 2 + ((2 * y - y0 - y1) / (y1 - y0)) ** 2 <= 1
+        return {
+            "x": 0.5 * (self.width - 1) + (x - (x0 + x1) / 2) / scale,
+            "y": 0.5 * (self.height - 1) - (y - (y0 + y1) / 2) / scale,
+            "facing": facing,
+            "incidence_deg": np.degrees(np.arccos(np.clip(
+                np.einsum("...i,i->...", normal, self.sun), -1.0, 1.0))),
+            "distance_km": np.linalg.norm(point - self.origin, axis=-1),
+        }
+
+    def apparent_radius_px(self, diameter_km: Any, distance_km: Any) -> np.ndarray:
+        if self.ground is None:
+            return super().apparent_radius_px(diameter_km, distance_km)
+        return 0.5 * np.asarray(diameter_km) / self.ground["km_per_pixel"]
+
+
 def region_frame(
     view: MoonView,
     lon_deg: float,
@@ -1307,9 +1342,8 @@ class Annotation:
     #: on the mare, as a paper chart does it -- rather than beside it with a
     #: leader.  Such a caption covers its own marker and carries no leader line.
     region: bool = False
-    #: The IAU outline, projected into frame pixels: a traced path for a rille
-    #: or ridge, the outer ring for a mare.  Crater circles keep using
-    #: :attr:`outline`, which the planner already draws as a rim.
+    #: The projected area ring or a legacy single path. Source polylines are
+    #: in :attr:`outline_paths` and crater rims are in :attr:`outline`.
     outline_path: Optional[Tuple[Tuple[float, float], ...]] = None
     outline_closed: bool = False
     #: The path the *name* follows when that is not the painted outline: a
@@ -1325,6 +1359,8 @@ class Annotation:
     #: crater captions carry their own so a main crater and its lettered
     #: satellite can differ by the reader's 字号强调 setting.
     font_px: float = 0.0
+    #: Source line parts projected separately, including detached branches.
+    outline_paths: Optional[Tuple[Tuple[Tuple[float, float], ...], ...]] = None
 
     @property
     def labelled(self) -> bool:
@@ -1363,6 +1399,10 @@ class Annotation:
                 else [[x, y] for x, y in self.outline_path]
             ),
             "outline_closed": bool(self.outline_closed),
+            "outline_paths": (
+                None if self.outline_paths is None
+                else [[[x, y] for x, y in path] for path in self.outline_paths]
+            ),
             "text_path": (
                 None if self.text_path is None
                 else [[x, y] for x, y in self.text_path]
@@ -1391,6 +1431,7 @@ class AnnotationPlan:
     #: sent to :func:`plan_annotations`).  The page uses it to decide whether a
     #: new selection needs another request.
     related: Optional[str] = None
+    terminator_targets: Tuple[Dict[str, Any], ...] = ()
 
     @property
     def labelled(self) -> int:
@@ -1414,6 +1455,7 @@ class AnnotationPlan:
             "font_px": self.font_px,
             "language": self.language,
             "related": self.related,
+            "terminator_targets": list(self.terminator_targets),
             "counts": {
                 "catalogue": self.catalogue_size,
                 "in_frame": self.in_frame,
@@ -1691,6 +1733,7 @@ def plan_annotations(
     focus: Optional[Dict[str, float]] = None,
     related: Optional[str] = None,
     lunar100: bool = False,
+    terminator_diameters: Optional[Tuple[float, float]] = None,
     region: bool = False,
     obstacles: Optional[Sequence[Tuple[float, float, float, float]]] = None,
     preferred: Optional[Dict[str, Tuple[float, float]]] = None,
@@ -1704,8 +1747,8 @@ def plan_annotations(
     features
         Catalogue to choose from; usually :func:`annotation_catalogue`.
     max_labels
-        Label budget.  Markers are still returned for features that lose their
-        label to the budget or to the layout.
+        Label budget. Zero hides all automatic labels and markers. An explicit
+        related-crater selection may still contribute highlight markers.
     min_radius_px
         Smallest apparent radius worth a marker, so a close-up of a mare floor
         does not fill up with the gazetteer's lettered craterlets.
@@ -1801,6 +1844,9 @@ def plan_annotations(
         it on, tagged existing places are painted in the Lunar 100 colour and
         the list's descriptive names are added; every locatable list entry also
         gets a marker even when the label budget is smaller than 97.
+    terminator_diameters
+        Optional inclusive diameter bounds in km. Relief features within their
+        low-Sun observing bands get first claim on the label budget.
     region
         Set the names of the named **tracts** -- the maria, lakes, bays and
         marshes of :data:`_REGION_CLASSES` -- across the formation itself
@@ -1956,7 +2002,10 @@ def plan_annotations(
         if not (-margin <= float(x[index]) <= frame.width - 1 + margin
                 and -margin <= float(y[index]) <= frame.height - 1 + margin):
             continue
-        points, _closed = _catalogue_outline(feature.name_en)
+        parts = line_parts(outline_for(feature.name_en) or {})
+        points = [point for part in parts for point in part]
+        if not points:
+            points, _closed = _catalogue_outline(feature.name_en)
         if not points or len(points) < 2:
             continue
         lat = np.array([point[1] for point in points], dtype=np.float64)
@@ -2010,6 +2059,7 @@ def plan_annotations(
         )
 
     candidates: List[Tuple[float, int, str]] = []
+    terminator_altitudes: Dict[int, float] = {}
     groups: Dict[int, str] = {}
     weights: Dict[int, int] = {}
     font_sizes: Dict[int, float] = {}
@@ -2071,6 +2121,15 @@ def plan_annotations(
             unlit += 1
             if only_illuminated:
                 continue
+        if (terminator_diameters is not None
+                and 0 < feature.diameter_km
+                and terminator_diameters[0] <= feature.diameter_km <= terminator_diameters[1]
+                and group in {"basin", "crater", "rima", "vallis", "mons", "dorsum",
+                              "rupes", "catena", "promontorium", "dome", "pit"}):
+            sun_altitude = 90.0 - float(incidence[index])
+            low, high = observing_solar_altitudes(feature.diameter_km)
+            if low <= sun_altitude <= high:
+                terminator_altitudes[index] = sun_altitude
         centrality = 1.0 - min(
             1.0, math.hypot(float(x[index]) - centre_x, float(y[index]) - centre_y) / half_diagonal
         )
@@ -2095,25 +2154,23 @@ def plan_annotations(
         candidates.append((score, index, family))
 
     candidates.sort(key=lambda item: (-item[0], item[1]))
+    terminator_candidates = [item for item in candidates if item[1] in terminator_altitudes]
     # The ordinary layout spends its budget from the highest tier down.  Tier 0
     # is not part of this budget: it is an overlay and is placed after the rest,
     # without collision tests, so the ordinary labels it lands on stay put.
     forced_indices: Set[int] = set()
     forced_candidates: List[Tuple[float, int, str]] = []
-    if max_labels <= 0:
-        # Zero density still keeps the IAU landing sites and the tier-zero
-        # overlay list: "no names" cannot mean hiding the landmarks the reader
-        # explicitly asked to keep.
-        chosen, over_budget = _select_by_family(candidates, max_labels)
-        forced_candidates = [item for item in candidates
-                             if weights.get(item[1]) == 0]
-        forced_indices = {item[1] for item in forced_candidates}
+    if max_labels == 0:
+        chosen, over_budget = [], len(candidates)
     else:
         forced_candidates = [item for item in candidates
                              if weights.get(item[1]) == 0]
         forced_indices = {item[1] for item in forced_candidates}
         normal = [item for item in candidates if weights.get(item[1]) != 0]
-        chosen = []
+        chosen = [item for item in terminator_candidates
+                  if item[1] not in forced_indices][:max_labels]
+        recommended = {item[1] for item in chosen}
+        normal = [item for item in normal if item[1] not in recommended]
         # 月海 gets the top ordinary tier *and* a reserved share of the budget:
         # the family round-robin alone could still leave Wet Sea or Sea of
         # Nectar unnamed at the default density.  The quota grows with the
@@ -2122,7 +2179,7 @@ def plan_annotations(
         maria = [item for item in normal if groups.get(item[1]) == "mare"]
         quota = len(maria) if max_labels >= len(maria) else max(
             2, int(round(max_labels * 0.5)))
-        name_maria = maria[:quota]
+        name_maria = maria[:min(quota, max_labels - len(chosen))]
         chosen.extend(name_maria)
         named_maria = {item[1] for item in name_maria}
         normal = [item for item in normal if item[1] not in named_maria]
@@ -2175,10 +2232,11 @@ def plan_annotations(
             chosen.extend(picked)
             over_budget += left
             remaining -= len(picked)
-        chosen.sort(key=lambda item: (weights.get(item[1], 5), -item[0], item[1]))
+        chosen.sort(key=lambda item: (item[1] not in recommended,
+                                      weights.get(item[1], 5), -item[0], item[1]))
     # 针对选框标注: a second budget spent only inside the box, so the box can be
     # denser without changing how many names the rest of the Moon gets.
-    if focus is not None:
+    if focus is not None and max_labels > 0:
         already = {index for _score, index, _family in chosen}
         focus_candidates = [
             item for item in candidates
@@ -2214,6 +2272,7 @@ def plan_annotations(
     # The Lunar 100 entries are the reason the switch was turned on; give their
     # captions the first claim on the layout.
     important_indices.update(forced_indices)
+    important_indices.update(terminator_altitudes)
     # Tier 0 is painted on top of the ordinary result: keep its markers and
     # captions, but do not feed it back into the collision grid.
     chosen.extend(forced_candidates)
@@ -2533,6 +2592,15 @@ def plan_annotations(
         font_px=float(font_px),
         language=language,
         related=related,
+        terminator_targets=tuple({
+            "en": features[index].name_en,
+            "zh": features[index].name_zh,
+            "lon": features[index].lon_deg,
+            "lat": features[index].lat_deg,
+            "class": groups[index],
+            "km": features[index].diameter_km,
+            "solar_altitude_deg": terminator_altitudes[index],
+        } for _, index, _ in terminator_candidates),
     )
 
 
@@ -2623,9 +2691,8 @@ def _attach_catalogue_outlines(
 ) -> List[Annotation]:
     """Project each feature's IAU outline into frame pixels.
 
-    A path that runs over the limb is dropped whole rather than clipped: half a
-    rille drawn to the edge of the disk would read as a feature that stops
-    there.  The trace is projected at the **ground elevation under each point**
+    Each line part is projected individually and discarded if it crosses the
+    limb. The trace is projected at the **ground elevation under each point**
     -- not on the reference sphere -- because that is where the renderer drew
     it.  Near the limb a mountain a few kilometres high projects outward from
     the sphere by several pixels, which is exactly the offset the rilles and
@@ -2662,6 +2729,11 @@ def _attach_catalogue_outlines(
     for item in items:
         entry = outline_for(item.name_en) or {}
         points, closed = _catalogue_outline(item.name_en)
+        parts = line_parts(entry)
+        paths = None
+        if parts:
+            paths = tuple(projected for part in parts
+                          if (projected := project(part)) is not None)
         # The name follows the interior centreline when the catalogue has one;
         # the ring is only the painted outline.  For a rille the same path is
         # the trace, so this covers both.  A ring without a centreline keeps
@@ -2683,7 +2755,7 @@ def _attach_catalogue_outlines(
             text_closed = True
         text_path = project(text_ground) if text_ground else None
         text_forward = _west_to_east(text_ground) if text_ground else True
-        if path is not None or text_path is not None:
+        if path is not None or text_path is not None or paths is not None:
             # The path rides alongside ``outline`` rather than replacing it:
             # the projected rim is still the reference circle for the classes
             # that have one, and callers pick the shape they want to paint.
@@ -2691,6 +2763,7 @@ def _attach_catalogue_outlines(
                 item,
                 outline_path=path if path is not None else item.outline_path,
                 outline_closed=closed,
+                outline_paths=paths,
                 text_path=text_path,
                 text_forward=text_forward,
                 text_closed=text_closed,

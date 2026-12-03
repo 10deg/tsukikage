@@ -130,11 +130,15 @@ jobs:
           files: out/windows-service/Tsukikage-windows-x64.zip
           overwrite_files: true
           body: |
-            Tsukikage 1.7.7 / 月面地图 1.2.0
+            光照模拟 1.8.0 / 月面地图 1.3.0
 
-            - 修复了一些 bug
-            - Clair-Obscur Effects 事件预报调整，可通过 src/moonlib/data/clair_obscur.csv 自定义事件列表与信息
-            - 实验功能新增“生日那天的月亮”功能，可寻找未来的相似相位、天平动的月亮
-            - 月面地图新增叠加层功能
+            - 光照模拟和月面地图均采用全新界面，优化了控件布局与操作流程。
+            - 加快光照模拟渲染和事件预报计算。
+            - 事件预报新增「当日推荐」，按当前观测地点和日期列出可见事件。
+            - 完善 Clair-Obscur Effects，支持在事件预报中编辑内置事件和添加自定义事件。
+            - 支持使用高分辨率地形数据生成全月面图像。
+            - 新增「光照实验室」，可自定义光源方向和高度。
+            - 支持导入自己的月面照片及 MoonLabeler v2 校准配置，将照片用作 3D 地形模型的纹理，并模拟拍摄时的光照。
+            - 月面地图修复了部分线状地貌的错误轮廓，并优化了地图交互与性能。
 
-            Windows 包需要 `kernels/` 目录完整才能运行；DEM/彩色底图请自行放入该目录。
+            解压 Windows x64 ZIP 后运行 `Tsukikage.exe`，并保留同目录下的 `kernels/`。高程和颜色纹理可放进该目录。

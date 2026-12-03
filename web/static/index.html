@@ -1,10 +1,13 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-ui="workspace">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Tsukikage</title>
+<link rel="icon" type="image/png" href="/static/tsukikage-logo.png">
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/workspace.css">
+<script defer src="/static/workspace.js"></script>
 </head>
 <body>
 
@@ -28,38 +31,7 @@
           </span>
         </label>
       </div>
-      <!-- 时间微调：九个按钮一排，中间是「同步设备时间」。步长从外到内由粗到细，
-           所以最左是 -1w（周）、最右是 +1w。一周是读者真正会用的最粗一档：月相
-           一个月走一圈，而"把某一相位往前挪一周"是挑观测日期时最常做的一件事；
-           日历月那一档留给事件预报的范围微调（那里两个端点一起挪，不改变窗口长度）。 -->
-      <div class="row time-nudge" id="time-nudge">
-        <button class="ghost mini" id="nudge-back-week" data-nudge="-1w"
-                title="往前一周">-1w</button>
-        <button class="ghost mini" id="nudge-back-day" data-nudge="-1d"
-                title="往前一天">-1d</button>
-        <button class="ghost mini" id="nudge-back-hour" data-nudge="-1h"
-                title="往前一小时">-1h</button>
-        <button class="ghost mini" id="nudge-back-minute" data-nudge="-1m"
-                title="往前一分钟">-1m</button>
-        <button class="ghost icon" id="sync-now" title="同步设备时间：把日期时间设为此刻">
-          <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <path d="M20.5 12a8.5 8.5 0 1 1-2.5-6" fill="none" stroke="currentColor"
-                  stroke-width="1.8" stroke-linecap="round"/>
-            <path d="M19 2.4v4.2h-4.2" fill="none" stroke="currentColor"
-                  stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M12 7.6V12l3.1 1.9" fill="none" stroke="currentColor"
-                  stroke-width="1.8" stroke-linecap="round"/>
-          </svg>
-        </button>
-        <button class="ghost mini" id="nudge-fwd-minute" data-nudge="+1m"
-                title="往后一分钟">+1m</button>
-        <button class="ghost mini" id="nudge-fwd-hour" data-nudge="+1h"
-                title="往后一小时">+1h</button>
-        <button class="ghost mini" id="nudge-fwd-day" data-nudge="+1d"
-                title="往后一天">+1d</button>
-        <button class="ghost mini" id="nudge-fwd-week" data-nudge="+1w"
-                title="往后一周">+1w</button>
-      </div>
+      <button type="button" class="ghost" id="sync-now" title="将观测时间设为设备当前时间">此刻</button>
 
       <div class="grid2">
         <label>纬度 °<span id="lat-hemi">N</span> <span class="en">Latitude</span>
@@ -98,22 +70,23 @@
         <!-- 月食只在发生时出现：不占一行常驻的“无”，也不加控制栏。 -->
         <dt id="mi-eclipse-dt" hidden><span class="zh">月食</span><span class="en">Eclipse</span></dt>
         <dd id="mi-eclipse-dd" hidden>—</dd>
-        <dt><span class="zh">照亮比例</span><span class="en">Illumination</span></dt><dd><i class="ref" title="站心：从观测地看"><span class="zh">站</span><span class="en">T</span></i><span id="mi-illum">—</span></dd>
+        <dt><span class="zh">照明率</span><span class="en">Illumination</span></dt><dd><i class="ref" title="站心：从观测地看"><span class="zh">站</span><span class="en">T</span></i><span id="mi-illum">—</span></dd>
         <dt><span class="zh">相位角</span><span class="en">Phase angle</span></dt><dd><i class="ref" title="站心：从观测地看"><span class="zh">站</span><span class="en">T</span></i><span id="mi-phase">—</span></dd>
         <dt><span class="zh">月龄</span><span class="en">Age</span></dt><dd id="mi-age">—</dd>
+        <dt><span class="zh">农历</span><span class="en">Lunar date</span></dt><dd id="mi-lunar">—</dd>
         <dt><span class="zh">天平动</span><span class="en">Libration</span></dt><dd id="mi-lib">—</dd>
         <dt><span class="zh">日下点</span><span class="en">Sub-solar</span></dt><dd id="mi-subsolar">—</dd>
         <dt><span class="zh">余经度</span><span class="en">Colongitude</span></dt><dd id="mi-colong">—</dd>
         <dt><span class="zh">地心距</span><span class="en">Distance</span></dt><dd id="mi-dist"><i class="ref ref-geo" title="地心：从地心看"><span class="zh">地</span><span class="en">G</span></i><span id="mi-dist-geo">—</span> / <i class="ref" title="站心：从观测地看"><span class="zh">站</span><span class="en">T</span></i><span id="mi-dist-topo">—</span> km</dd>
-        <dt><span class="zh">视直径</span><span class="en">Angular size</span></dt><dd id="mi-diam">—</dd>
+        <dt><span class="zh">视直径</span><span class="en">Angular size</span></dt><dd><i class="ref" title="站心：从观测地看"><span class="zh">站</span><span class="en">T</span></i><span id="mi-diam">—</span></dd>
         <dt><span class="zh">视半径</span><span class="en">Angular radius</span></dt><dd id="mi-rad">—</dd>
         <dt><span class="zh">高度</span><span class="en">Altitude</span></dt><dd id="mi-alt">—</dd>
         <dt><span class="zh">方位角</span><span class="en">Azimuth</span></dt><dd id="mi-az">—</dd>
         <dt><span class="zh">赤经</span><span class="en">Right ascension</span></dt><dd id="mi-ra">—</dd>
         <dt><span class="zh">赤纬</span><span class="en">Declination</span></dt><dd id="mi-dec">—</dd>
-        <dt><span class="zh">与太阳距角</span><span class="en">Elongation</span></dt><dd id="mi-elong">—</dd>
+        <dt><span class="zh">与日距角</span><span class="en">Elongation</span></dt><dd id="mi-elong">—</dd>
         <dt><span class="zh">太阳高度</span><span class="en">Sun altitude</span></dt><dd id="mi-sunalt">—</dd>
-        <dt><span class="zh">地照</span><span class="en">Earthshine</span></dt><dd id="mi-earth">—</dd>
+        <dt><span class="zh">地照亮度</span><span class="en">Earthshine</span></dt><dd id="mi-earth">—</dd>
         <dt><span class="zh">轨道速度</span><span class="en">Velocity</span></dt><dd id="mi-vel">—</dd>
         <dt><span class="zh">光行时</span><span class="en">Light time</span></dt><dd id="mi-light">—</dd>
         <dt class="sep"><span class="zh">月出</span><span class="en">Moonrise</span></dt><dd id="mi-rise">—</dd>
@@ -137,11 +110,12 @@
           <span id="phase-lunar">—</span>
         </div>
         <dl class="strip-grid" id="phase-facts">
-          <dt>照亮</dt><dd id="phase-illum">—</dd>
-          <dt>视直径</dt><dd id="phase-diameter">—</dd>
-          <dt>与太阳距角</dt><dd id="phase-elongation">—</dd>
-          <dt>高度 / 方位</dt><dd id="phase-horizon">—</dd>
-          <dt>余经度</dt><dd id="phase-colong">—</dd>
+          <dt><span class="zh">照明率</span><span class="en">Illumination</span></dt><dd id="phase-illum">—</dd>
+          <dt><span class="zh">余经度</span><span class="en">Colongitude</span></dt><dd id="phase-colong">—</dd>
+          <dt><span class="zh">视直径</span><span class="en">Angular size</span></dt><dd><i class="ref" title="站心：从观测地看"><span class="zh">站</span><span class="en">T</span></i><span id="phase-diameter">—</span></dd>
+          <dt><span class="zh">与日距角</span><span class="en">Elongation</span></dt><dd id="phase-elongation">—</dd>
+          <dt><span class="zh">高度</span><span class="en">Altitude</span></dt><dd id="phase-alt">—</dd>
+          <dt><span class="zh">方位</span><span class="en">Azimuth</span></dt><dd id="phase-az">—</dd>
         </dl>
       </div>
     </div>
@@ -149,7 +123,8 @@
          （图 + 文字）的下方，而不是压在 72 px 的月相图下面。 -->
     <div class="experiment-entry-row">
       <button class="ghost mini experiment-open" id="experiment-open"
-              title="实验功能：月面点太阳高度 / 计算器 / 裸眼3D">实验功能</button>
+              title="实验功能：月面点太阳高度 / 裸眼3D">实验功能</button>
+      <button class="ghost mini" id="calculator-open" aria-controls="calculator-window" aria-expanded="false">计算器</button>
     </div>
 
   </aside>
@@ -163,7 +138,6 @@
       <figure class="view view-disk" data-view="disk">
         <figcaption class="disk-head">
           <div class="disk-title-row">
-            <span class="view-title">全月面 <span class="en">Full disk</span></span>
             <!-- 视角不是常用功能，所以它不占左栏的常驻行：只在全月面标题栏
                  最右侧留一个小按钮。按下＝月背模式（假想地心），弹起＝近地侧。
                  该视角与观测地点无关；从月背看，月面东侧在画面左边。 -->
@@ -202,7 +176,7 @@
             <button class="ghost" id="measure-tool" aria-pressed="false"
                     title="在全月面上拖一条线量距离并显示沿线高程；按住 Ctrl / ⌘ 拖动画圆，量半径与沿半径的平均高程">测量工具</button>
             <button class="ghost icon reset" id="label-reset" title="将所有标注设置复位"></button>
-            <button class="ghost caret" id="label-more" aria-expanded="false" title="更多标注设置">▸</button>
+            <button class="ghost caret" id="label-more" aria-expanded="false" title="更多标注设置">标注设置</button>
             <!-- 地貌搜索住在这一行的最右，和「月面地貌标注」开关同级：它不是一个
                  可以收起来的外观选项，而是一直要用的入口。下面的几何标注因此
                  向上补位，图标行不再被搜索框压窄。 -->
@@ -211,8 +185,20 @@
                      placeholder="支持中英文">
               <datalist id="feature-options"></datalist>
             </label>
-            <div class="annot-detail" id="annot-detail">
+            <div class="annot-detail" id="annot-detail" hidden>
             <div class="label-controls" id="label-controls">
+              <div id="label-terminator-controls">
+                <label class="check inline" title="让处于适合低角度光照的地貌优先标注，并按直径筛选推荐清单">
+                  <input type="checkbox" id="label-terminator-priority"> 阴影带优先
+                </label>
+                <div class="terminator-filter" id="terminator-filter" hidden>
+                  <label>直径
+                    <input type="number" id="terminator-min" min="0" value="15" step="1" aria-label="最小直径 km">–
+                    <input type="number" id="terminator-max" min="0" value="300" step="1" aria-label="最大直径 km"> km
+                  </label>
+                  <select id="terminator-targets" aria-label="推荐地貌" title="选择推荐地貌，把选框移到该地貌"></select>
+                </div>
+              </div>
               <label class="check inline">名称
                 <select id="label-language">
                   <option value="zh" selected>中文</option>
@@ -322,6 +308,8 @@
                    清空只清这些点，不动地貌标注的分类与位置。 -->
               <button class="ghost" id="manual-clear"
                       title="清除全部手动标记（Ctrl / ⌘ + 点击添加的锚点）">清空手动标记</button>
+              <button class="ghost" id="temporary-clear" disabled
+                      title="清空临时标记；Ctrl / ⌘ + Shift + 点击全月面可添加临时标记">清空临时标记</button>
             </div>
 
           <!-- 分界线以上是标注样式；以下先是几何标注，再是地貌分类。 -->
@@ -375,30 +363,28 @@
             </div>
           </div>
         </figcaption>
-        <div class="view-body" id="body-disk">
+        <div class="view-body" id="body-disk" tabindex="0">
           <div class="canvas-stack" id="disk-stack">
             <canvas id="disk"></canvas>
           </div>
           <canvas id="overlay"></canvas>
           <canvas id="labels-disk" class="labels"></canvas>
           <div class="busy" id="disk-busy">渲染中…</div>
-          <!-- 选框坐标在左下角，实时经纬度在右下角，底边相平；选框坐标用
-               与「预览」相同的浮层格式。 -->
           <div class="disk-bottom-hud">
             <div class="selection-inputs disk-selection">
-              <label>中心纬度 <span class="en">Lat</span>
-                <input type="number" id="sel-lat" step="0.001" placeholder="—">
+              <label title="中心纬度，负值为南纬">
+                <input type="number" id="sel-lat" step="0.001" placeholder="—" aria-label="中心纬度（°N）">
+                <span aria-hidden="true">°N</span>
               </label>
-              <label>中心经度 <span class="en">Lon</span>
-                <input type="number" id="sel-lon" step="0.001" placeholder="—">
+              <label title="中心经度，负值为西经">
+                <input type="number" id="sel-lon" step="0.001" placeholder="—" aria-label="中心经度（°E）">
+                <span aria-hidden="true">°E</span>
               </label>
-              <label>旋转角 <span class="en">Rot</span>
-                <span class="pick-row">
-                  <input type="number" id="sel-rotation" value="0" step="0.5">
-                  <button class="ghost icon reset" id="sel-reset-rot"
-                          title="旋转角归零"></button>
-                </span>
+              <label title="旋转角">
+                <input type="number" id="sel-rotation" value="0" step="0.5" aria-label="旋转角（°）">
+                <span aria-hidden="true">°</span>
               </label>
+              <button class="ghost icon reset" id="sel-reset-rot" title="旋转角归零"></button>
             </div>
             <!-- 经纬度读数不拦鼠标；选中标注时改成标记点坐标。 -->
             <div class="coord-hud" id="coord-hud-disk" hidden></div>
@@ -408,22 +394,38 @@
                直接键入任意像素数（上限由服务端给出）。 -->
           <div class="view-toolbar">
           <div class="view-tools" id="preview-tools">
-            <label class="check inline" title="整月面预览的分辨率（px），分辨率越高渲染越慢。">
+            <div class="preview-resolution">
               <span>预览</span>
-              <select id="preview-preset">
-                <option value="480">480</option>
-                <option value="600">600</option>
-                <option value="800">800</option>
-                <option value="1000">1000</option>
-                <option value="1200" selected>1200</option>
-                <option value="1500">1500</option>
-                <option value="2000">2000</option>
-                <option value="3000">3000</option>
-                <option value="custom">自定义…</option>
-              </select>
-              <input type="text" id="preview-px" inputmode="numeric" value="1200" size="5">
+              <span class="preview-resolution-control">
+                <input type="text" id="preview-px" inputmode="numeric" value="1200" readonly
+                       aria-label="全月面预览分辨率" title="双击数字可输入预览分辨率">
+                <span class="preview-resolution-menu">
+                  <select id="preview-preset" aria-label="全月面预览分辨率档位">
+                    <option value="480">480</option>
+                    <option value="600">600</option>
+                    <option value="800">800</option>
+                    <option value="1000">1000</option>
+                    <option value="1200" selected>1200</option>
+                    <option value="1500">1500</option>
+                    <option value="2000">2000</option>
+                    <option value="native">原始分辨率</option>
+                    <option value="3000">3000</option>
+                    <option value="4000" disabled>4000</option>
+                    <option value="5000" disabled>5000</option>
+                    <option value="6000" disabled>6000</option>
+                    <option value="8000" disabled>8000</option>
+                    <option value="10000" disabled>10000</option>
+                    <option value="hi-3000" disabled>3000（Hi）</option>
+                    <option value="hi-4000" disabled>4000（Hi）</option>
+                    <option value="hi-5000" disabled>5000（Hi）</option>
+                    <option value="hi-6000" disabled>6000（Hi）</option>
+                    <option value="hi-8000" disabled>8000（Hi）</option>
+                    <option value="hi-10000" disabled>10000（Hi）</option>
+                  </select>
+                </span>
+              </span>
               <span>px</span>
-            </label>
+            </div>
             <button class="ghost mini" id="preview-default"
                     title="把当前参数（含预览分辨率）写入 default.conf">设为默认</button>
             <!-- 每像素采样：n×n 条光线平均成一个像素。全月面预览以前写死 1，
@@ -456,6 +458,10 @@
                 <option value="1.8">1.8 px</option>
               </select>
             </label>
+            <label class="check inline" title="全月面预览和保存共用的地照增益。1 为模拟亮度。">
+              <span>地照增益</span>
+              <input type="text" id="disk-earthshine-gain" inputmode="decimal" value="1" size="4">
+            </label>
           </div>
           <!-- 隐藏选框：选框是一个控件，不是画面的一部分；看得见地面时它还留在
                原来的位置，只是不画出来。 -->
@@ -472,7 +478,9 @@
 
           <!-- 测量工具的高程剖面：黑底白线，出现在预览工具栏下方。 -->
           <div class="measure-chart" id="measure-chart" hidden>
+            <div class="measure-chart-bar">高程曲线</div>
             <canvas id="measure-chart-canvas"></canvas>
+            <span class="measure-chart-resize" title="调整高程曲线窗口大小"></span>
           </div>
 
           <!-- 图窗右上角：缩放。 -->
@@ -492,37 +500,37 @@
         <!-- 保存整月面：整月面自己的分辨率、格式与是否带地照，与右下两张近景图无关。
              排在状态行下面、月相栏上面。 -->
         <div class="disk-save-bar" id="disk-save-bar">
-          <label class="check inline" title="保存整月面时按这个分辨率重新，分辨率越高渲染越慢。">
+          <label class="check inline" title="以当前底图保存，或输入更小的尺寸缩放">
             保存分辨率
-            <select id="disk-preset">
-              <option value="480">480</option>
-              <option value="600">600</option>
-              <option value="800">800</option>
-              <option value="900">900</option>
-              <option value="1000">1000</option>
-              <option value="1200">1200</option>
-              <option value="1400">1400</option>
-              <option value="1500">1500</option>
-              <option value="1600">1600</option>
-              <option value="1800">1800</option>
-              <option value="1920">1920</option>
-              <option value="2000">2000</option>
-              <option value="2160">2160</option>
-              <option value="2400">2400</option>
-              <option value="3840">3840</option>
-              <option value="4000">4000</option>
-              <option value="5000">5000</option>
-              <option value="native" selected>原始分辨率</option>
-              <option value="custom">自定义…</option>
-            </select>
-            <input type="text" id="disk-px" inputmode="numeric" value="2400" size="6">
+            <span class="preview-resolution-control">
+              <input type="text" id="disk-px" inputmode="numeric" value="1200"
+                     aria-label="全月面保存分辨率" title="大于当前预览的档位会重新渲染后保存">
+              <span class="preview-resolution-menu">
+                <select id="disk-preset">
+                  <option value="480">480</option>
+                  <option value="600">600</option>
+                  <option value="800">800</option>
+                  <option value="900">900</option>
+                  <option value="1000">1000</option>
+                  <option value="1200">1200</option>
+                  <option value="1400">1400</option>
+                  <option value="1500">1500</option>
+                  <option value="1600">1600</option>
+                  <option value="1800">1800</option>
+                  <option value="1920">1920</option>
+                  <option value="2000">2000</option>
+                  <option value="3000">3000</option>
+                  <option value="4000">4000</option>
+                  <option value="5000">5000</option>
+                  <option value="6000">6000</option>
+                  <option value="8000">8000</option>
+                  <option value="native" selected>当前分辨率</option>
+                </select>
+              </span>
+            </span>
           </label>
           <span class="unit" id="disk-scale"
                 title="这个分辨率下，一个像素对应月面上的多少公里">px</span>
-          <label class="check inline" title="保存时把月面地貌标注与几何标注（含显示掩星轨迹）一并画进文件">
-            <input type="checkbox" id="disk-annotated" checked>
-            <span>地貌</span>
-          </label>
           <label class="check inline" title="保存时加入地照模拟的效果">
             <input type="checkbox" id="disk-earthshine" checked>
             <span>地照</span>
@@ -531,16 +539,16 @@
             <input type="checkbox" id="disk-centre-lit">
             <span>亮面居中</span>
           </label>
-          <label class="check inline" title="地照增益：1.0 是模拟的亮度值（地照亮度约为阳光的万一）。">
-            地照增益
-            <input type="text" id="disk-earthshine-gain" inputmode="decimal" value="1" size="4">
-          </label>
           <label class="check inline">格式
             <select id="disk-format">
               <option value="png">PNG</option>
               <option value="jpg" selected>JPG</option>
               <option value="tif">TIF</option>
             </select>
+          </label>
+          <label class="check inline" title="关闭后保存透明背景，仅适用于 PNG">
+            <input type="checkbox" id="disk-background" checked disabled>
+            <span>背景</span>
           </label>
           <!-- HDR is a JPEG thing (ISO 21496-1 gain map), so the switch only
                appears when JPEG is the chosen format. -->
@@ -559,6 +567,18 @@
               <option value="6">6 档 · 峰值 64×（多数显示器到不了）</option>
             </select>
           </label>
+          <div class="disk-eclipse-photo">
+            <label class="check inline" title="压暗亮缘并提亮本影，应用于全月面、近景、动画和导出">
+              <input type="checkbox" id="eclipse-photo-hdr">
+              <span>月食HDR</span>
+            </label>
+            <label class="check inline" title="0% 使用默认曝光。数值越大，压暗亮缘和提亮本影越明显">
+              强度
+              <input type="range" id="eclipse-photo-strength" min="0" max="100" step="1" value="100"
+                     aria-label="月食HDR 强度" disabled>
+              <output id="eclipse-photo-strength-out">100%</output>
+            </label>
+          </div>
           <button class="gold" id="disk-save">保存图像 <span class="en">Save image</span></button>
         </div>
 
@@ -576,12 +596,17 @@
                  任何事——它的作用是把这一栏和「高分辨率模拟 / 后期处理」归成一类。 -->
             <button class="tab" aria-pressed="true">实时特写</button>
           </span>
+          <span class="zoom" id="live-zoom" aria-label="实时特写缩放">
+            <button class="ghost mini" id="live-minus" aria-label="缩小实时特写">−</button>
+            <b id="live-zoom-value">100%</b>
+            <button class="ghost mini" id="live-plus" aria-label="放大实时特写">+</button>
+            <button class="ghost mini" id="live-fit" aria-label="实时特写适应窗口">适应</button>
+          </span>
         </figcaption>
         <div class="view-body info-body" id="body-info">
-          <!-- 实时特写：永远框住选框（那是这一帧要渲染的地面），所以没有倍率选项。
-               下面的输入框是选框的精确值，键盘也能摆位。 -->
+          <!-- 实时特写在适应窗口时显示完整选框。 -->
           <figure class="magnifier" id="magnifier">
-            <canvas id="magnify" title="跟着选框走，与鼠标位置无关"></canvas>
+            <canvas id="magnify"></canvas>
             <figcaption id="magnify-info">先在月面上框选一块区域。</figcaption>
           </figure>
           <!-- 三个数并作一排：它们是同一个选框的三个坐标，分两排读反而像两组设置。
@@ -646,6 +671,29 @@
         </div>
         <p class="view-foot" id="result-info">—</p>
 
+        <details class="disk-save-bar" id="lab-light-fallback">
+          <summary>光照实验室</summary>
+          <div id="lab-light-panel">
+            <div class="lab-light-fields">
+              <label class="check inline" title="关闭后，更新模拟即可恢复当前时刻的太阳光照">
+                <input type="checkbox" id="lab-light-on"> 启用手动光照
+              </label>
+              <label title="以选框中心为参考">光源方向
+                <select id="lab-light-direction" disabled>
+                  <option value="E">东</option><option value="S">南</option>
+                  <option value="W" selected>西</option><option value="N">北</option>
+                </select>
+              </label>
+              <label>光照高度
+                <input type="number" id="lab-light-altitude" min="-90" max="90" step="0.5" value="10" disabled> °
+              </label>
+            </div>
+            <div class="lab-light-actions">
+              <span id="lab-light-reference" role="status" title="已应用的光照参考点"></span>
+              <button class="ghost" id="lab-light-region">更新模拟</button>
+            </div>
+          </div>
+        </details>
         <!-- 近景图的保存排：与全月面那一排同一种排法——分辨率的三件套（长边/短边、
              档位、数字）都收在「保存分辨率」这一个标签里，像素单位那个 span 顺便
              显示"一个像素值多少"，于是这一排和全月面那一排一样高。 -->
@@ -656,28 +704,33 @@
               <option value="long" selected>长边</option>
               <option value="short">短边</option>
             </select>
-            <select id="out-preset" title="保存的分辨率">
-              <option value="480">480</option>
-              <option value="600">600</option>
-              <option value="800">800</option>
-              <option value="900">900</option>
-              <option value="1000">1000</option>
-              <option value="1200">1200</option>
-              <option value="1400">1400</option>
-              <option value="1500">1500</option>
-              <option value="1600">1600</option>
-              <option value="1800">1800</option>
-              <option value="1920">1920</option>
-              <option value="2000">2000</option>
-              <option value="2160">2160</option>
-              <option value="2400">2400</option>
-              <option value="3840">3840</option>
-              <option value="4000">4000</option>
-              <option value="5000">5000</option>
-              <option value="native" selected>原始分辨率</option>
-              <option value="custom">自定义…</option>
-            </select>
-            <input type="text" id="out-px" inputmode="numeric" value="1200" size="6">
+            <span class="preview-resolution-control">
+              <input type="text" id="out-px" inputmode="numeric" value="1200"
+                     aria-label="模拟图像保存分辨率" title="保存图像的像素数">
+              <span class="preview-resolution-menu">
+                <select id="out-preset" title="保存的分辨率">
+                  <option value="480">480</option>
+                  <option value="600">600</option>
+                  <option value="800">800</option>
+                  <option value="900">900</option>
+                  <option value="1000">1000</option>
+                  <option value="1200">1200</option>
+                  <option value="1400">1400</option>
+                  <option value="1500">1500</option>
+                  <option value="1600">1600</option>
+                  <option value="1800">1800</option>
+                  <option value="1920">1920</option>
+                  <option value="2000">2000</option>
+                  <option value="2160">2160</option>
+                  <option value="2400">2400</option>
+                  <option value="3840">3840</option>
+                  <option value="4000">4000</option>
+                  <option value="5000">5000</option>
+                  <option value="native" selected>原始分辨率</option>
+                  <option value="custom">自定义…</option>
+                </select>
+              </span>
+            </span>
           </label>
           <span class="unit" id="save-info"
                 title="保存文件里一个像素对应天上的多少角秒、月面上的多少公里">px</span>
@@ -690,7 +743,7 @@
             <span>几何</span>
           </label>
           <label class="check inline" title="保存时加入地照模拟的效果">
-            <input type="checkbox" id="region-earthshine" checked>
+            <input type="checkbox" id="region-earthshine">
             <span>地照</span>
           </label>
           <label class="check inline" title="地照增益：1.0 是模拟的亮度值（地照亮度约为阳光的万一）">
@@ -704,6 +757,8 @@
               <option value="tif">TIF</option>
             </select>
           </label>
+          <button class="ghost mini" id="disk-generate-full" aria-haspopup="dialog"
+                  aria-label="高分辨率全月面" title="按模拟物理分辨率生成并保存全月面">Hi</button>
           <a class="as-link gold" id="download" download="moon.jpg"
              aria-disabled="true" title="先生成模拟，才有图可存">保存图像</a>
         </div>
@@ -718,10 +773,10 @@
   <aside class="col col-right" id="col-right">
 
     <div class="col-actions">
-      <button class="gold" id="refresh" title="重新渲染全月面">更新月面 <span class="en">Refresh</span></button>
+      <button class="gold" id="refresh" title="重新渲染全月面"><span id="refresh-label">更新月面</span> <span class="en" id="refresh-label-en">Refresh</span></button>
       <button class="primary" id="generate" title="重新生成高分辨率模拟">生成模拟 <span class="en">Generate</span></button>
       <label class="check inline" title="设置完参数后自动刷新重新模拟（部分设置始终关闭）">
-        <input type="checkbox" id="auto-refresh">
+        <input type="checkbox" id="auto-refresh" checked>
         <span>自动刷新</span>
       </label>
       <a class="app-version" id="app-version" href="https://github.com/10deg/tsukikage"
@@ -737,12 +792,8 @@
       <div class="pane pane-a">
         <section class="group" id="sim-panel">
           <div class="pane-head">
-            <span class="tabs" id="sim-tabs">
-              <button class="tab" data-sim="settings" aria-pressed="true">模拟设置</button>
-              <button class="tab" data-sim="data" aria-pressed="false">数据源设置</button>
-            </span>
-            <button class="ghost icon reset" id="output-reset"
-            title="把模拟设置里的每一项恢复为默认值"></button>
+            <button class="ghost mini reset" id="output-reset"
+                    title="把模拟设置里的每一项恢复为默认值">复位</button>
           </div>
           <div id="sim-settings">
             <div class="grid2">
@@ -795,6 +846,45 @@
                 <input type="number" id="earthshine-gain" value="1" step="0.1" min="0" max="100">
               </label>
             </div>
+            <section id="sim-data" aria-labelledby="sim-data-title">
+              <h4 id="sim-data-title">数据源</h4>
+              <div class="grid2 source-grid">
+                <label title="选择高分辨率模拟采用的高程（DEM）数据">高程数据 <span class="en">Elevation data</span>
+                  <select id="data-source"></select>
+                </label>
+                <label title="自动读取 kernels 目录下可用的星历文件；切换后重载内核，无需重启服务">星历 <span class="en">Ephemeris</span>
+                  <span class="pick-row">
+                    <select id="ephemeris-mode">
+                      <option value="">读取中…</option>
+                    </select>
+                  </span>
+                </label>
+              </div>
+              <div class="grid2 source-grid">
+                <div class="source-field" title="按当前选框，从在线产品里下载这一块区域的高分辨率高程（DEM）数据用于模拟">
+                  <div class="source-head">
+                    <label for="patch-product">区域高清补片 <span class="en">Region patch</span></label>
+                    <span class="source-buttons">
+                      <button class="ghost mini" id="patch-download" title="按当前选框，从在线产品里下载这一块区域的高分辨率高程（DEM）数据用于模拟">下载</button>
+                      <button class="ghost mini" id="patch-cancel" hidden
+                              title="终止正在进行的区域补片下载，并清理未完成的中间文件">终止</button>
+                    </span>
+                  </div>
+                  <select id="patch-product"></select>
+                </div>
+                <div class="source-field" title="选择整月面使用的已烘焙金字塔；下拉里是不同分辨率的缓存">
+                  <div class="source-head">
+                    <label for="pyramid-select">金字塔 <span class="en">Pyramid</span></label>
+                    <button class="ghost mini" id="terrain-rebuild" title="按当前数据源重新烘焙整月面金字塔；耗时较长">重新构建</button>
+                  </div>
+                  <select id="pyramid-select"></select>
+                </div>
+              </div>
+              <p class="hint" id="data-source-note" hidden></p>
+              <p class="hint" id="ephemeris-note" hidden></p>
+              <p class="hint" id="patch-note" hidden></p>
+              <p class="hint" id="terrain-rebuild-note" hidden></p>
+            </section>
             <!-- 地照的两个星等不再写在这里：它们描述的是画出来的那一帧，
                  所以跟在全月面窗口下面的信息行里（#disk-info）。 -->
             <!-- 其余光线选项一律收进「高级设置」：默认只看光度模型与地照增益 -->
@@ -825,9 +915,10 @@
                     <option value="relief">无纹理</option>
                   </select>
                 </label>
-                <label class="keep-label" title="对用于光照的高程层做 3×3 中值平滑：轻 = 一遍，强 = 两遍。可压低 LOLA 轨道条带/插值格，但也会软化只有几个像素大的小坑与山脊；默认关闭"><span>去条纹</span>
+                <label class="keep-label" title="仅法线：保边平滑日照亮度所用的法线，保留原高程及投影阴影。轻、强：对地形做一遍或两遍中值平滑，也会软化细小地貌。默认关闭。"><span>去条纹</span>
                   <select id="terrain-denoise">
                     <option value="0" selected>关</option>
+                    <option value="3">仅法线</option>
                     <option value="1">轻</option>
                     <option value="2">强</option>
                   </select>
@@ -836,14 +927,13 @@
                      same kind of number as 每像素采样 (a quality/cost trade), but
                      that one now sits beside 物理分辨率, where the frame it
                      describes is chosen.  The render is band-parallel, so this is
-                     a real ceiling, not a priority hint; blank means "let the
-                     library use every core". -->
-                <label title="渲染按横带分给多个线程；默认用本机的全部核心（自动识别的最大值），调小可以给主机留出余量。">
+                     a real ceiling; a blank value uses the automatic budget. -->
+                <label title="渲染按横带分给多个线程。留空使用均衡自动档，最多 6 个线程；填入数值可手动调整。">
                   并行数 <span class="en">CPU workers</span>
                   <input type="number" id="parallel" min="1" max="64" step="1"
                          placeholder="自动">
                 </label>
-                <label title="阴影边缘的细分步数：越大越接近真实边缘，也越耗费性能。只决定阴影**边缘**切得多细，不改变地形自身的纹理。">
+                <label title="阴影射线的采样步数。提高步数可细化长阴影轮廓，1024 步耗时较长。自动档在预览、整月面出图和近景中分别使用 48、64 和 256 步。">
                   阴影精度 <span class="en">Shadow steps</span>
                   <select id="shadow-steps">
                     <option value="auto" selected>自动</option>
@@ -856,46 +946,6 @@
               </div>
             </details>
           </div>
-          <div id="sim-data" hidden>
-            <div class="grid2 source-grid">
-              <label title="选择高分辨率模拟采用的高程（DEM）数据">数据源 <span class="en">Data source</span>
-                <select id="data-source"></select>
-              </label>
-              <label title="自动读取 kernels 目录下可用的星历文件；切换后重载内核，无需重启服务">星历 <span class="en">Ephemeris</span>
-                <span class="pick-row">
-                  <select id="ephemeris-mode">
-                    <option value="">读取中…</option>
-                  </select>
-                </span>
-              </label>
-            </div>
-            <div class="grid2 source-grid">
-              <div class="source-field" title="按当前选框，从在线产品里下载这一块区域的高分辨率高程（DEM）数据用于模拟">
-                <div class="source-head">
-                  <label for="patch-product">区域高清补片 <span class="en">Region patch</span></label>
-                  <span class="source-buttons">
-                    <button class="ghost mini" id="patch-download" title="按当前选框，从在线产品里下载这一块区域的高分辨率高程（DEM）数据用于模拟">下载</button>
-                    <button class="ghost mini" id="patch-cancel" hidden
-                            title="终止正在进行的区域补片下载，并清理未完成的中间文件">终止</button>
-                  </span>
-                </div>
-                <select id="patch-product"></select>
-              </div>
-              <div class="source-field" title="选择整月面使用的已烘焙金字塔；下拉里是不同分辨率的缓存">
-                <div class="source-head">
-                  <label for="pyramid-select">金字塔 <span class="en">Pyramid</span></label>
-                  <button class="ghost mini" id="terrain-rebuild" title="按当前数据源重新烘焙整月面金字塔；耗时较长">重新构建</button>
-                </div>
-                <select id="pyramid-select"></select>
-              </div>
-            </div>
-            <!-- Progress and provenance stay available to scripts and screen
-                 readers, but the tab itself shows only the four controls. -->
-            <p class="hint" id="data-source-note" hidden></p>
-            <p class="hint" id="ephemeris-note" hidden></p>
-            <p class="hint" id="patch-note" hidden></p>
-            <p class="hint" id="terrain-rebuild-note" hidden></p>
-          </div>
         </section>
 
         <!-- 望远镜与相机合成一栏，用标签页分开：两套参数描述的是同一台仪器。
@@ -903,16 +953,14 @@
              相机"只是把它说过的话再说一遍，还占掉一行高度。 -->
         <section class="group" id="train-panel">
           <span class="tabs" id="train-tabs">
-            <button class="tab" data-train="telescope" aria-pressed="true">望远镜</button>
-            <button class="tab" data-train="camera" aria-pressed="false">相机</button>
-            <button class="tab" data-train="eyepiece" aria-pressed="false">目镜</button>
+            <button class="tab" data-train="telescope" aria-current="true" aria-pressed="false" title="点击切换标签，再次点击可切换使用望远镜参数">望远镜</button>
+            <button class="tab" data-train="camera" aria-current="false" aria-pressed="false" title="点击切换标签，再次点击可切换锁定选框大小">相机</button>
+            <button class="tab" data-train="eyepiece" aria-current="false" aria-pressed="false" title="点击切换标签，再次点击可切换启用目镜视场遮罩">目镜</button>
+            <button class="ghost mini" id="eyepiece-reset" hidden>复位</button>
           </span>
 
           <div class="train-pane" id="train-telescope">
-            <label class="check">
-              <input type="checkbox" id="manual-train">
-              <span>使用下列参数 <span class="en">use these</span></span>
-            </label>
+            <input type="checkbox" id="manual-train" hidden>
             <div class="grid2">
               <label>口径 mm <span class="en">Aperture</span>
                 <input type="number" id="aperture" value="203.2" step="1">
@@ -937,10 +985,7 @@
           </div>
 
           <div class="train-pane" id="train-camera" hidden>
-            <label class="check">
-              <input type="checkbox" id="sel-locked">
-              <span>锁定选框大小 <span class="en">lock box size</span></span>
-            </label>
+            <input type="checkbox" id="sel-locked" hidden>
             <div class="grid2">
               <label>长边 px <span class="en">Width</span>
                 <input type="number" id="sensor-w" value="3008" step="1">
@@ -963,12 +1008,7 @@
           <!-- 目镜：在后期成片上盖一层"从目镜里看"的效果。它不改渲染，只在
                合成/保存时按参数画：视场圆外的暗晕、边角的桶形畸变。 -->
           <div class="train-pane" id="train-eyepiece" hidden>
-            <label class="check">
-              <input type="checkbox" id="eyepiece-on">
-              <!-- 那句"视场直径取画幅短边"从行里挪进了悬停提示：它是这条开关的
-                   定义，读一次就够，而它占的那几个字让这一行比上下两行都长。 -->
-              <span title="视场直径取画幅短边。">目镜视场遮罩 <span class="en">eyepiece mask</span></span>
-            </label>
+            <input type="checkbox" id="eyepiece-on" hidden>
             <div class="grid2">
               <label title="暗晕的径向轮廓：1 线性下降，越大越「中间亮、边上暗」，0.3 则接近一块均匀的暗角">
                 暗晕强度
@@ -1000,7 +1040,6 @@
           <span class="tabs" id="proc-image-tabs">
             <button class="tab" data-image="imaging" aria-pressed="true">成像模拟</button>
             <button class="tab" data-image="post" aria-pressed="false">后期处理</button>
-            <button class="tab" data-image="model" aria-pressed="false">3D模型</button>
           </span>
           <div id="proc-controls">
           <div class="train-pane" id="proc-imaging">
@@ -1078,8 +1117,6 @@
                   >
             <output id="sharpen-strength-out">1.00</output>
           </div>
-          <button class="outline compact wide" id="disk-generate-full"
-                  title="按当前全月面设置生成一张完整月面">使用当前设置生成全月面</button>
           </div>
 
           <div class="train-pane" id="proc-post" hidden>
@@ -1134,85 +1171,6 @@
 
           </div>
 
-          <!-- 3D模型：成像模拟 / 后期处理之后的第三种输出。不是第三张照片，
-               而是当前选框的实体切片。 -->
-          <div class="train-pane" id="proc-model" hidden>
-            <div class="grid2">
-              <label>范围 <span class="en">Scope</span>
-                <select id="mesh-scope">
-                  <option value="selection" selected>当前选框</option>
-                  <option value="moon">全月面</option>
-                </select>
-              </label>
-              <label title="打印模型长边的地面长度；短边按选框宽高比取整">长边尺寸 mm <span class="en">Long side</span>
-                <input type="number" id="mesh-size-mm" value="100" min="5" max="10000" step="1">
-              </label>
-            </div>
-            <div id="mesh-selection-controls">
-              <div class="grid2">
-                <label title="底部平面距离选框内 DEM 最低点多少公里；这是模型的底座厚度">底部厚度 km <span class="en">Base</span>
-                  <input type="number" id="mesh-base-km" value="2" min="0" max="100" step="0.1">
-                </label>
-                <label title="只放大高度方向；1 是物理正确值，起伏太小、想打印得更明显时可以调高">垂向夸张 × <span class="en">Vertical</span>
-                  <input type="number" id="mesh-vertical" value="1" min="0.1" max="20" step="0.1">
-                </label>
-              </div>
-              <div class="grid2">
-                <label title="沿长边的采样数；匹配当前数据源按当前 DEM 的原生分辨率计算采样数。">采样 <span class="en">Samples</span>
-                  <select id="mesh-resolution"
-                          title="采样：沿模型长边方向的 DEM 网格采样点数。数值越高，地形细节越多、文件越大；「匹配当前数据源」按 DEM 原生分辨率计算。">
-                    <option value="auto" selected>匹配当前数据源</option>
-                    <option value="128">128</option>
-                    <option value="256">256</option>
-                    <option value="384">384</option>
-                    <option value="512">512</option>
-                    <option value="768">768</option>
-                  </select>
-                </label>
-                <label id="mesh-lighting-row" title="生成 Blender 预览场景时使用的默认光照">光照 <span class="en">Lighting</span>
-                  <select id="mesh-blend-light">
-                    <option value="low">低角度光照</option>
-                    <option value="phase" selected>当前月相光照</option>
-                  </select>
-                </label>
-              </div>
-              <div class="row mesh-shape-row">
-                <label class="check inline" title="用椭圆选框代替矩形选框；模型按地面圆形底面生成">
-                  <input type="checkbox" id="mesh-ellipse">
-                  <span>椭圆选框</span>
-                </label>
-                <label class="check inline">
-                  <input type="checkbox" id="mesh-corrected">
-                  <span>使用带投影修正的选框</span>
-                </label>
-                <button class="ghost mini" id="mesh-reset"
-                        title="把选框方向复位；椭圆选框同时恢复为正圆">复位</button>
-              </div>
-            </div>
-            <div class="grid2" id="mesh-moon-controls" hidden>
-              <label>直径 mm <span class="en">Diameter</span>
-                <input type="number" id="mesh-moon-size-mm" value="200" min="5" max="2000" step="1">
-              </label>
-              <label title="赤道方向的网格采样数；纹理宽度为其两倍，最大 2048">分辨率 <span class="en">Resolution</span>
-                <select id="mesh-moon-resolution">
-                  <option value="512">512</option>
-                  <option value="1024" selected>1024</option>
-                  <option value="2048">2048</option>
-                </select>
-              </label>
-            </div>
-            <div class="grid2 mesh-actions">
-              <button class="primary" id="mesh-export">导出 STL <span class="en">Export STL</span></button>
-              <button class="outline" id="mesh-export-glb"
-                      title="带地貌纹理的 GLB（单位 m），可直接拖进 Blender 查看">导出 GLB <span class="en">Export GLB</span></button>
-              <button class="outline compact wide" id="mesh-export-blend"
-                      title="生成可直接用 Blender 打开的 .blend 预览场景（含纹理与无穷远太阳）">生成 Blender 预览场景</button>
-            </div>
-            <a class="download-link" id="mesh-download" hidden>下载文件</a>
-            <p class="hint" id="mesh-status" hidden></p>
-            <p class="hint" id="mesh-plan" hidden></p>
-          </div>
-
           <div class="row proc-actions">
             <!-- 镜像：两个直角三角形说的是"图往哪边翻"，"⇋ / ⇅"说的是"有个东西
                  可以拨"——左右翻转用 ◀▶，上下翻转用 ▲▼。镜像两个字占的宽度和上面
@@ -1251,7 +1209,107 @@
           <span class="tabs" id="proc-tabs">
             <button class="tab" data-proc="events" aria-pressed="true">事件预报</button>
             <button class="tab" data-proc="animation" aria-pressed="false">生成动画</button>
+            <button class="tab" data-proc="model" aria-pressed="false">3D模型</button>
           </span>
+
+          <div class="train-pane" id="proc-model" hidden>
+            <div class="grid2 mesh-fields">
+              <label>范围 <span class="en">Scope</span>
+                <select id="mesh-scope">
+                  <option value="selection" selected>当前选框</option>
+                  <option value="moon">全月面</option>
+                </select>
+              </label>
+              <label title="打印模型长边的地面长度；短边按选框宽高比取整">长边尺寸 mm <span class="en">Long side</span>
+                <input type="number" id="mesh-size-mm" value="100" min="5" max="10000" step="1">
+              </label>
+            </div>
+            <div id="mesh-selection-controls">
+              <div class="grid2 mesh-fields">
+                <label title="底部平面距离选框内 DEM 最低点多少公里；这是模型的底座厚度">底部厚度 km <span class="en">Base</span>
+                  <input type="number" id="mesh-base-km" value="2" min="0" max="100" step="0.1">
+                </label>
+                <label title="只放大高度方向；1 是物理正确值，起伏太小、想打印得更明显时可以调高">垂向夸张 × <span class="en">Vertical</span>
+                  <input type="number" id="mesh-vertical" value="1" min="0.1" max="20" step="0.1">
+                </label>
+                <label title="沿长边的采样数；匹配当前数据源按当前 DEM 的原生分辨率计算采样数。">采样 <span class="en">Samples</span>
+                  <select id="mesh-resolution"
+                          title="采样：沿模型长边方向的 DEM 网格采样点数。数值越高，地形细节越多、文件越大；「匹配当前数据源」按 DEM 原生分辨率计算。">
+                    <option value="auto" selected>匹配当前数据源</option>
+                    <option value="128">128</option>
+                    <option value="256">256</option>
+                    <option value="384">384</option>
+                    <option value="512">512</option>
+                    <option value="768">768</option>
+                  </select>
+                </label>
+                <label id="mesh-lighting-row" title="生成 Blender 预览场景时使用的默认光照">光照 <span class="en">Lighting</span>
+                  <select id="mesh-blend-light">
+                    <option value="low">低角度光照</option>
+                    <option value="phase" selected>当前月相光照</option>
+                  </select>
+                </label>
+              </div>
+              <div class="mesh-shape-row">
+                <label class="check inline" title="用椭圆选框代替矩形选框；模型按地面圆形底面生成">
+                  <input type="checkbox" id="mesh-ellipse">
+                  <span>椭圆选框</span>
+                </label>
+                <label class="check inline" title="使用带投影修正的选框">
+                  <input type="checkbox" id="mesh-corrected">
+                  <span>投影修正</span>
+                </label>
+                <button class="ghost mini" id="mesh-reset"
+                        title="把选框方向复位；椭圆选框同时恢复为正圆">复位</button>
+              </div>
+            </div>
+            <div class="grid2 mesh-fields" id="mesh-moon-controls" hidden>
+              <label>直径 mm <span class="en">Diameter</span>
+                <input type="number" id="mesh-moon-size-mm" value="200" min="5" max="2000" step="1">
+              </label>
+              <label title="赤道方向的网格采样数；纹理宽度为其两倍，最大 2048">分辨率 <span class="en">Resolution</span>
+                <select id="mesh-moon-resolution">
+                  <option value="512">512</option>
+                  <option value="1024" selected>1024</option>
+                  <option value="2048">2048</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid2 mesh-actions">
+              <button class="primary" id="mesh-export">导出 STL <span class="en">Export STL</span></button>
+              <button class="outline" id="mesh-export-glb"
+                      title="带地貌纹理的 GLB（单位 m），可直接拖进 Blender 查看">导出 GLB <span class="en">Export GLB</span></button>
+              <button class="outline compact wide" id="mesh-export-blend"
+                      title="生成可直接用 Blender 打开的 .blend 预览场景（含纹理与无穷远太阳）">生成 Blender 预览场景</button>
+            </div>
+            <a class="download-link" id="mesh-download" hidden>下载文件</a>
+            <p class="hint" id="mesh-status" hidden></p>
+            <p class="hint" id="mesh-plan" hidden></p>
+            <section class="mesh-photo" aria-labelledby="mesh-photo-title">
+              <h3 id="mesh-photo-title">实拍纹理</h3>
+              <div class="mesh-photo-row">
+                <button class="outline" type="button" id="mesh-photo-import"
+                        title="同时选择 MoonLabeler v2 校准配置和原照片，自动读取拍摄时间、视角和照片覆盖范围">导入照片与配置</button>
+                <div class="mesh-photo-scale">
+                  <label for="mesh-photo-kmpx-preset" title="按此物理尺度给地形网格采样，过细时按模型采样上限输出">物理分辨率</label>
+                  <select id="mesh-photo-kmpx-preset">
+                    <option value="0.5" selected>0.5 km/px</option>
+                  </select>
+                  <input type="number" id="mesh-photo-km" value="0.5" step="any" min="0"
+                         inputmode="decimal" aria-label="自定义物理分辨率（km/px）" title="自定义物理分辨率（km/px）" hidden>
+                </div>
+              </div>
+              <input type="file" id="mesh-photo-files" accept=".moonlabel,.moonlabeler,.json,application/json,image/*,.tif,.tiff" multiple hidden>
+              <p class="mesh-photo-status" id="mesh-photo-info" role="status" hidden></p>
+              <p class="mesh-photo-status" id="mesh-photo-error" role="alert" hidden></p>
+              <div class="grid2 mesh-actions">
+                <button class="outline" type="button" id="mesh-photo-glb" disabled>生成 GLB</button>
+                <button class="outline" type="button" id="mesh-photo-blend" disabled>生成 Blender 场景</button>
+              </div>
+              <a class="download-link" id="mesh-photo-download" hidden>下载文件</a>
+              <p class="mesh-photo-status" id="mesh-photo-status" role="status" hidden></p>
+            </section>
+          </div>
 
           <!-- 事件预报：一次只看一类事件（开关不可多选），下面列出算出来的时间。
                地平线以下的时刻灰显，双击把客户端时间设到那一刻。 -->
@@ -1270,12 +1328,13 @@
             <div class="event-clair">
               <label for="event-clair">Clair-Obscur Effects</label>
               <select id="event-clair" title="选择一种瞬变光影事件；按余经度排序"></select>
-              <button class="ghost mini" id="clair-refresh" title="重新读取内置 CSV 与用户 CSV">刷新</button>
+              <button class="ghost mini" id="clair-editor-open">编辑</button>
             </div>
             <div class="event-actions">
               <button class="ghost mini" id="event-window-open" title="在更大的窗口中浏览表格">在新窗口查看表格</button>
               <button class="ghost mini" id="event-visible-only" aria-pressed="false"
                       title="只列出地平线以上、当前观测地点可见的事件">筛选可见</button>
+              <button class="ghost mini" id="events-refresh" title="重新计算当前事件分类">刷新</button>
               <span class="event-count" id="event-count">—</span>
             </div>
             <div class="event-list" id="event-list"></div>
@@ -1390,16 +1449,14 @@
             <!-- 每像素采样：n×n 条光线平均成一个像素，把月面边缘与明暗界线上的
                  锯齿平均掉。最细的物理分辨率下，阴影顶端会露出地形栅格的纹理，
                  这个旋钮就是为它准备的。 -->
-            <div class="row anim-quality">
-              <label class="check inline" title="每像素采样：n×n 条光线平均成一个像素，使月面边缘和明暗界线更干净，代价是 n² 倍渲染时间">
-                <span class="slider-label">采样</span>
-                <select id="anim-samples">
-                  <option value="1" selected>1×</option>
-                  <option value="2">2×</option>
-                  <option value="3">3×</option>
-                  <option value="4">4×</option>
-                </select>
-              </label>
+            <div class="param-row" title="每像素采样：n×n 条光线平均成一个像素，使月面边缘和明暗界线更干净，代价是 n² 倍渲染时间">
+              <label class="slider-label" for="anim-samples">采样</label>
+              <select id="anim-samples">
+                <option value="1" selected>1×</option>
+                <option value="2">2×</option>
+                <option value="3">3×</option>
+                <option value="4">4×</option>
+              </select>
             </div>
             <div class="param-row">
               <span class="slider-label">范围</span>
@@ -1408,6 +1465,24 @@
                 <option value="disk">全月面</option>
                 <option value="region" selected>当前选框</option>
               </select>
+            </div>
+            <div class="param-row">
+              <label class="slider-label" for="anim-origin">视点</label>
+              <select id="anim-origin" title="地心视点去除站心视差造成的周日天平动">
+                <option value="topocentric">站心</option>
+                <option value="geocentric">地心</option>
+              </select>
+              <label class="check inline" title="使用固定角度视场，月面大小随视直径变化">
+                <input type="checkbox" id="anim-apparent-size"><span>视直径变化</span>
+              </label>
+            </div>
+            <div class="row">
+              <label class="check inline" title="一起下载 MP4 和渲染原尺寸的 PNG 帧">
+                <input type="checkbox" id="anim-save-frames"><span>保存原始单帧</span>
+              </label>
+              <label class="check inline" title="在独立 PNG 中绘制地貌、几何标注和时间戳">
+                <input type="checkbox" id="anim-frames-annotated" disabled><span>单帧带标注和时间戳</span>
+              </label>
             </div>
             <div class="row">
               <label class="check inline" title="保存时加入地照模拟的效果">
@@ -1438,36 +1513,31 @@
                 <span>应用后期处理</span>
               </label>
             </div>
-            <div class="row">
-              <label class="check inline" title="10 bit HEVC + PQ（HDR10）">
+            <div class="param-row">
+              <label class="check inline slider-label" title="10 bit HEVC + PQ（HDR10）">
                 <input type="checkbox" id="anim-hdr">
                 <span>HDR</span>
               </label>
-              <label class="check inline" title="把这一帧的峰值抬到 SDR 的多少倍">动态范围
-                <select id="anim-hdr-stops">
-                  <option value="1">1 档 · 峰值 2×</option>
-                  <option value="2">2 档 · 峰值 4×</option>
-                  <option value="3" selected>3 档 · 峰值 8×</option>
-                  <option value="4">4 档 · 峰值 16×</option>
-                  <option value="5">5 档 · 峰值 32×</option>
-                  <option value="6">6 档 · 峰值 64×</option>
-                </select>
-              </label>
+              <select id="anim-hdr-stops" aria-label="HDR 动态范围" title="动态范围：把这一帧的峰值抬到 SDR 的多少倍">
+                <option value="1">1 档 · 峰值 2×</option>
+                <option value="2">2 档 · 峰值 4×</option>
+                <option value="3" selected>3 档 · 峰值 8×</option>
+                <option value="4">4 档 · 峰值 16×</option>
+                <option value="5">5 档 · 峰值 32×</option>
+                <option value="6">6 档 · 峰值 64×</option>
+              </select>
             </div>
-            <div class="row">
-              <label class="check inline" title="在每一帧的角落标注时刻，格式 2026-10-16 14:35 UTC+8h">
+            <div class="param-row">
+              <label class="check inline slider-label" title="在每一帧的角落标注时刻，格式 2026-10-16 14:35 UTC+8h">
                 <input type="checkbox" id="anim-timestamp">
                 <span>含时间戳</span>
               </label>
-              <label class="check inline" title="时间戳画在画面的哪一个角">
-                位置
-                <select id="anim-timestamp-corner">
-                  <option value="left-top" selected>左上</option>
-                  <option value="right-top">右上</option>
-                  <option value="left-bottom">左下</option>
-                  <option value="right-bottom">右下</option>
-                </select>
-              </label>
+              <select id="anim-timestamp-corner" aria-label="时间戳位置" title="时间戳画在画面的哪一个角">
+                <option value="left-top" selected>左上</option>
+                <option value="right-top">右上</option>
+                <option value="left-bottom">左下</option>
+                <option value="right-bottom">右下</option>
+              </select>
               <label class="check inline" title="时间戳离画面边界多少个像素">
                 边距
                 <input type="number" id="anim-timestamp-margin" value="16" min="0" max="400" step="1">
@@ -1504,7 +1574,7 @@
      它不是一张 matplotlib 图，而是同一套 az_el 采样的交互页面：时间标注、
      距角连线、轨迹特写和显示范围都由读者自己调，最后可以整窗存成 PNG。 -->
 <div class="sky-backdrop" id="sky-backdrop" hidden>
-  <div class="sky-window" id="sky-window" role="dialog" aria-modal="true"
+  <div class="sky-window workspace-feature-window" id="sky-window" role="dialog" aria-modal="true"
        aria-labelledby="sky-heading">
     <!-- 八个边框手柄：四条边、四个角，都可以拖动改窗口大小。 -->
     <div class="sky-resize" data-sky-resize="n"></div>
@@ -1520,7 +1590,6 @@
       <div class="sky-heading" id="sky-heading"
            title="拖动标题栏移动窗口；拖动窗口的四边或四角改变大小">天空位置示意图 <span class="en">Sky position</span></div>
       <div class="sky-head-tools">
-        <span class="sky-badge" id="sky-mode">地平线视图</span>
         <button class="ghost" id="sky-lock-view" aria-pressed="true" title="视角已锁定">锁定当前视角</button>
         <button class="ghost" id="sky-refresh" title="按主界面的时间和地点重新计算">重新计算</button>
         <button class="ghost" id="sky-reset" title="把显示范围恢复到自动适配的状态，并解除锁定">复位视角</button>
@@ -1529,23 +1598,34 @@
       </div>
     </header>
 
-    <div class="sky-controls sky-when-row">
-      <!-- 这张图有自己的时刻：读者想看的常常是"那一天的黄昏"，而不是主界面的
-           时间。三件套（日期、时刻、时区）与主界面的同名控件同义，另外一排
-           ±1d/±1h/±15m/±1m 让它像钟表一样走。 -->
-      <label title="设置当前/开始日期">日期
-        <input type="date" id="sky-date">
-      </label>
-      <label title="设置当前/开始时刻">时间
-        <input type="time" id="sky-time" step="60">
-      </label>
-      <label title="与主界面的时区设置互相独立">时区
-        <input type="number" id="sky-tz" step="0.5" min="-12" max="14" value="8">
-        <span class="unit">h</span>
-      </label>
-      <button class="ghost mini" id="sky-from-main"
-              title="把主界面的日期、时刻和时区取到这张图">取主界面时刻</button>
-      <button class="ghost mini" id="sky-sync-main">将时间同步到主界面</button>
+    <div class="feature-toolbar">
+      <div class="feature-time-fields">
+        <label title="设置当前/开始日期">日期
+          <input type="date" id="sky-date">
+        </label>
+        <label title="设置当前/开始时刻">时间
+          <input type="time" id="sky-time" step="60">
+        </label>
+        <label title="与主界面的时区设置互相独立">时区
+          <input type="number" id="sky-tz" step="0.5" min="-12" max="14" value="8">
+          <span class="unit">h</span>
+        </label>
+        <button class="ghost mini" id="sky-from-main"
+                title="把主界面的日期、时刻和时区取到这张图">取主界面时刻</button>
+        <button class="ghost mini" id="sky-sync-main">将时间同步到主界面</button>
+      </div>
+      <div class="feature-time-steps" id="sky-nudge" role="group" aria-label="时间步长">
+        <span>时间步长</span>
+        <button class="ghost mini" id="sky-nudge-back-day" data-nudge="-1d" data-range="sky">-1d</button>
+        <button class="ghost mini" id="sky-nudge-back-hour" data-nudge="-1h" data-range="sky">-1h</button>
+        <button class="ghost mini" id="sky-nudge-back-quarter" data-nudge="-15m" data-range="sky">-15m</button>
+        <button class="ghost mini" id="sky-nudge-back-minute" data-nudge="-1m" data-range="sky">-1m</button>
+        <button class="ghost mini" id="sky-now" title="跳到主界面当前的时刻">此刻</button>
+        <button class="ghost mini" id="sky-nudge-fwd-minute" data-nudge="+1m" data-range="sky">+1m</button>
+        <button class="ghost mini" id="sky-nudge-fwd-quarter" data-nudge="+15m" data-range="sky">+15m</button>
+        <button class="ghost mini" id="sky-nudge-fwd-hour" data-nudge="+1h" data-range="sky">+1h</button>
+        <button class="ghost mini" id="sky-nudge-fwd-day" data-nudge="+1d" data-range="sky">+1d</button>
+      </div>
       <label title="以当前时刻为中心，向前后各展开多少小时">时间跨度 ±
         <input type="number" id="sky-span" value="6" min="0.25" max="24" step="0.25">
         <span class="unit">h</span>
@@ -1589,22 +1669,16 @@
         <input type="checkbox" id="sky-closeup">
         <span>轨迹特写</span>
       </label>
-      <!-- 步长按钮仍是“拨钟”的手指；展开后直接排在按钮右边，不换行。 -->
-      <span class="sky-step">
-        <button class="ghost mini" id="sky-nudge-toggle"
-                aria-expanded="false" title="展开或收起逐级时间步进按钮">时间步长</button>
-        <span class="sky-nudge" id="sky-nudge" hidden>
-          <button class="ghost mini" id="sky-nudge-back-day" data-nudge="-1d" data-range="sky">-1d</button>
-          <button class="ghost mini" id="sky-nudge-back-hour" data-nudge="-1h" data-range="sky">-1h</button>
-          <button class="ghost mini" id="sky-nudge-back-quarter" data-nudge="-15m" data-range="sky">-15m</button>
-          <button class="ghost mini" id="sky-nudge-back-minute" data-nudge="-1m" data-range="sky">-1m</button>
-          <button class="ghost mini" id="sky-now" title="跳到主界面当前的时刻">此刻</button>
-          <button class="ghost mini" id="sky-nudge-fwd-minute" data-nudge="+1m" data-range="sky">+1m</button>
-          <button class="ghost mini" id="sky-nudge-fwd-quarter" data-nudge="+15m" data-range="sky">+15m</button>
-          <button class="ghost mini" id="sky-nudge-fwd-hour" data-nudge="+1h" data-range="sky">+1h</button>
-          <button class="ghost mini" id="sky-nudge-fwd-day" data-nudge="+1d" data-range="sky">+1d</button>
-        </span>
-      </span>
+    </div>
+
+    <div class="sky-plot" id="sky-plot"
+         title="拖动文字改位置，双击文字改名，滚轮缩放，双击空白复位">
+      <canvas id="sky-canvas"></canvas>
+      <div class="sky-empty" id="sky-empty">正在计算天空位置…</div>
+    </div>
+
+    <footer class="sky-foot" id="sky-foot">
+      <span id="sky-summary">—</span>
       <span class="sky-save">
         <label title="按长边或短边指定保存图片的分辨率，长宽比不变">保存
           <select id="sky-save-ref">
@@ -1616,16 +1690,6 @@
         <span class="unit">px</span>
         <button class="gold" id="sky-save">保存 PNG</button>
       </span>
-    </div>
-
-    <div class="sky-plot" id="sky-plot">
-      <canvas id="sky-canvas"></canvas>
-      <div class="sky-empty" id="sky-empty">正在计算天空位置…</div>
-    </div>
-
-    <footer class="sky-foot" id="sky-foot">
-      <span id="sky-summary">—</span>
-      <span class="sky-hint">拖动文字或标题改位置 · × 隐藏 · 双击改名 · 拖动图框边缘调范围（两轴等比） · 滚轮缩放 · 双击空白复位</span>
     </footer>
   </div>
 </div>
@@ -1636,7 +1700,7 @@
      工具栏按固定的顺序排列：类型、坐标轴、时间、文本、样式、坐标、白色、
      动画，以及只有部分曲线才有的选项。 -->
 <div class="sky-backdrop" id="curve-backdrop" hidden>
-  <div class="sky-window" id="curve-window" role="dialog" aria-modal="true"
+  <div class="sky-window workspace-feature-window" id="curve-window" role="dialog" aria-modal="true"
        aria-labelledby="curve-heading">
     <div class="sky-resize" data-sky-resize="n"></div>
     <div class="sky-resize" data-sky-resize="s"></div>
@@ -1651,7 +1715,6 @@
       <div class="sky-heading" id="curve-heading"
            title="拖动标题栏移动窗口；拖动窗口的四边或四角改变大小；双击可改主标题">曲线图 <span class="en">Curves</span></div>
       <div class="sky-head-tools">
-        <span class="sky-badge" id="curve-mode">月亮8字</span>
         <label class="check inline curve-lock">
           <input type="checkbox" id="curve-lock-axes" checked>
           <span>锁定坐标轴</span>
@@ -1665,7 +1728,7 @@
     </header>
 
     <div class="curve-toolbar">
-      <div class="sky-controls" id="curve-controls">
+      <div class="feature-toolbar" id="curve-controls">
         <label title="选择要画的曲线">类型
           <select id="curve-kind">
             <option value="moon8" selected>月亮8字</option>
@@ -1696,39 +1759,6 @@
             </select>
           </label>
         </span>
-        <span class="curve-when" id="curve-when">
-          <label title="曲线的第一个本地日期">起始
-            <input type="date" id="curve-date">
-          </label>
-          <label title="第一天的本地时刻；月亮每天推迟约 51 分钟，太阳每天同一时刻（标准8字采样）">时刻
-            <input type="time" id="curve-time" step="60">
-          </label>
-          <label title="曲线图自己的时区，与主界面独立；带符号，如 +8 / -5">时区
-            <input type="text" id="curve-tz" inputmode="numeric" value="+8" size="3">
-          </label>
-          <label title="采样多少天；一个月亮8字约 30 天，太阳8字通常取一年">跨度
-            <input type="number" id="curve-days" min="1" max="366" step="1" value="30">
-            <span class="unit">天</span>
-          </label>
-          <button class="ghost mini" id="curve-this-year"
-                  title="把起始日期设为本年第一天，跨度设为本年天数">选择本年</button>
-          <button class="ghost mini" id="curve-this-month"
-                  title="把起始日期设为当前月份第一天，跨度设为该月天数">选择本月</button>
-          <button class="ghost mini" id="curve-from-main"
-                  title="把主界面的日期与时刻填进来">取主界面时刻</button>
-          <button class="ghost mini" id="curve-nudge-toggle"
-                  aria-expanded="false" title="展开或收起逐级时间步进按钮">时间步长</button>
-          <span class="sky-nudge" id="curve-nudge" hidden>
-            <button class="ghost mini" id="curve-nudge-back-month" data-curve-nudge="-1M" title="往前一个月">-1M</button>
-            <button class="ghost mini" id="curve-nudge-back-day" data-curve-nudge="-1d" title="往前一天">-1d</button>
-            <button class="ghost mini" id="curve-nudge-back-hour" data-curve-nudge="-1h" title="往前一小时">-1h</button>
-            <button class="ghost mini" id="curve-nudge-back-minute" data-curve-nudge="-1m" title="往前一分钟">-1m</button>
-            <button class="ghost mini" id="curve-nudge-fwd-minute" data-curve-nudge="+1m" title="往后一分钟">+1m</button>
-            <button class="ghost mini" id="curve-nudge-fwd-hour" data-curve-nudge="+1h" title="往后一小时">+1h</button>
-            <button class="ghost mini" id="curve-nudge-fwd-day" data-curve-nudge="+1d" title="往后一天">+1d</button>
-            <button class="ghost mini" id="curve-nudge-fwd-month" data-curve-nudge="+1M" title="往后一个月">+1M</button>
-          </span>
-        </span>
         <span class="curve-earth" id="curve-earth" hidden>
           <label title="地照曲线采用的地球反照率与相位函数；只影响曲线，不改变主界面的月面渲染">地球模型
             <select id="curve-earth-model">
@@ -1749,16 +1779,50 @@
             <span>叠加月面/地照比</span>
           </label>
         </span>
-        <button class="ghost mini" id="curve-add-text"
-                title="在图上添加一个可拖动、双击可编辑的文本框">添加文本</button>
-        <button class="ghost mini" id="curve-style-toggle"
-                aria-pressed="false" title="线条、点样式与颜色">样式</button>
-        <button class="ghost mini" id="curve-limits-toggle"
-                aria-pressed="false" title="坐标范围、轴反向与轴上下限">坐标</button>
-        <button class="ghost mini" id="curve-white-toggle"
-                aria-pressed="false" title="切换为白色背景；坐标、文字与线条自动换成深色">白色</button>
-        <button class="ghost mini" id="curve-animation-toggle"
-                aria-pressed="false" title="展开动画控制；数据点按时间或横坐标依次播放动画">动画</button>
+        <div class="feature-time-fields" id="curve-when">
+          <label title="曲线的第一个本地日期">起始
+            <input type="date" id="curve-date">
+          </label>
+          <label title="第一天的本地时刻；月亮每天推迟约 51 分钟，太阳每天同一时刻（标准8字采样）">时刻
+            <input type="time" id="curve-time" step="60">
+          </label>
+          <label title="曲线图自己的时区，与主界面独立；带符号，如 +8 / -5">时区
+            <input type="text" id="curve-tz" inputmode="numeric" value="+8" size="3">
+          </label>
+          <label title="采样多少天；一个月亮8字约 30 天，太阳8字通常取一年">跨度
+            <input type="number" id="curve-days" min="1" max="366" step="1" value="30">
+            <span class="unit">天</span>
+          </label>
+          <button class="ghost mini" id="curve-this-year"
+                  title="把起始日期设为本年第一天，跨度设为本年天数">选择本年</button>
+          <button class="ghost mini" id="curve-this-month"
+                  title="把起始日期设为当前月份第一天，跨度设为该月天数">选择本月</button>
+          <button class="ghost mini" id="curve-from-main"
+                  title="把主界面的日期与时刻填进来">取主界面时刻</button>
+        </div>
+        <div class="feature-time-steps" id="curve-nudge" role="group" aria-label="时间步长">
+          <span>时间步长</span>
+          <button class="ghost mini" id="curve-nudge-back-month" data-curve-nudge="-1M" title="往前一个月">-1M</button>
+          <button class="ghost mini" id="curve-nudge-back-day" data-curve-nudge="-1d" title="往前一天">-1d</button>
+          <button class="ghost mini" id="curve-nudge-back-hour" data-curve-nudge="-1h" title="往前一小时">-1h</button>
+          <button class="ghost mini" id="curve-nudge-back-minute" data-curve-nudge="-1m" title="往前一分钟">-1m</button>
+          <button class="ghost mini" id="curve-nudge-fwd-minute" data-curve-nudge="+1m" title="往后一分钟">+1m</button>
+          <button class="ghost mini" id="curve-nudge-fwd-hour" data-curve-nudge="+1h" title="往后一小时">+1h</button>
+          <button class="ghost mini" id="curve-nudge-fwd-day" data-curve-nudge="+1d" title="往后一天">+1d</button>
+          <button class="ghost mini" id="curve-nudge-fwd-month" data-curve-nudge="+1M" title="往后一个月">+1M</button>
+        </div>
+        <div class="feature-actions">
+          <button class="ghost mini" id="curve-add-text"
+                  title="在图上添加一个可拖动、双击可编辑的文本框">添加文本</button>
+          <button class="ghost mini" id="curve-style-toggle"
+                  aria-pressed="false" title="线条、点样式与颜色">样式</button>
+          <button class="ghost mini" id="curve-limits-toggle"
+                  aria-pressed="false" title="坐标范围、轴反向与轴上下限">坐标</button>
+          <button class="ghost mini" id="curve-white-toggle"
+                  aria-pressed="false" title="切换为白色背景；坐标、文字与线条自动换成深色">白色</button>
+          <button class="ghost mini" id="curve-animation-toggle"
+                  aria-pressed="false" title="展开动画控制；数据点按时间或横坐标依次播放动画">动画</button>
+        </div>
         <label class="check inline" id="curve-phase-label" hidden title="把每个数据点画成该时刻的月相模拟图">
           <input type="checkbox" id="curve-show-phase">
           <span>显示月相</span>
@@ -1886,7 +1950,8 @@
       </div>
     </div>
 
-    <div class="sky-plot" id="curve-plot">
+    <div class="sky-plot" id="curve-plot"
+         title="拖动文字或标题改位置，双击文字改名，双击空白复位视角">
       <canvas id="curve-canvas"></canvas>
       <div class="sky-empty" id="curve-empty">正在计算曲线…</div>
     </div>
@@ -1904,15 +1969,128 @@
         <span class="unit">px</span>
         <button class="gold" id="curve-save">保存 PNG</button>
       </span>
-      <span class="sky-hint" title="拖动图上文字或标题可移动；点右上角 × 隐藏；双击标题或文本框可改名；双击空白复位视角">拖动文字改位置 · × 隐藏 · 双击改名</span>
     </footer>
   </div>
 </div>
 
-<!-- ── 实验功能：月面点太阳高度 / 计算器 ───────────────────────────────
-     两个标签页共用同一个浮窗；原来的月面点太阳高度只是第一个标签页。 -->
+<!-- ── 计算器 ────────────────────────────────────────────────────── -->
+<div class="sky-backdrop" id="calculator-backdrop" hidden>
+  <div class="sky-window workspace-feature-window" id="calculator-window" role="dialog"
+       aria-modal="true" aria-labelledby="calculator-heading">
+    <header class="sky-head">
+      <div class="sky-heading" id="calculator-heading">计算器</div>
+      <div class="sky-head-tools">
+        <button class="ghost icon" id="calculator-close" title="关闭计算器" aria-label="关闭">×</button>
+      </div>
+    </header>
+    <div class="calculator-body">
+      <div class="feature-toolbar">
+        <div class="feature-actions">
+          <select id="calc-scope" title="上一次 / 下一次 不配合时间段；过去 / 未来 需要时间段">
+            <option value="previous">上一次</option>
+            <option value="next" selected>下一次</option>
+            <option value="past">过去</option>
+            <option value="future">未来</option>
+          </select>
+          <input type="number" id="calc-span-value" value="1" min="1" max="52" step="1"
+                 title="时间段的长度">
+          <select id="calc-span-unit" title="时间段的单位">
+            <option value="week">周</option>
+            <option value="month">月</option>
+            <option value="year" selected>年</option>
+          </select>
+          <span class="calc-word">内</span>
+        </div>
+        <div class="feature-actions">
+          <select id="calc-target" title="要比较的月球量；高度角的最高/最低在余经度与观测时刻相同的月亮中挑选">
+            <option value="age" selected>月龄</option>
+            <option value="illumination">照明度</option>
+            <option value="libration">天平动</option>
+            <option value="shadow">阴影带</option>
+            <option value="altitude">高度角</option>
+            <option value="phase_libration">指定月相的天平动</option>
+            <option value="phase_altitude">同月相的高度角</option>
+          </select>
+          <select id="calc-mode" title="匹配方式">
+            <option value="same" selected>相同</option>
+            <option value="similar">相似</option>
+            <option value="highest">最高</option>
+            <option value="lowest">最低</option>
+          </select>
+          <span class="calc-word">的时间</span>
+        </div>
+        <label class="calc-error" id="calc-error-label" title="相似检索的允许误差">误差
+          <input type="number" id="calc-error" value="1" min="0" step="0.1">
+          <span id="calc-error-unit">天</span>
+        </label>
+        <label class="calc-error" id="calc-phase-label" hidden
+               title="月球相对太阳的地心黄经差，0° 为朔，90° 为上弦，180° 为望，270° 为下弦">
+          月相 <input type="number" id="calc-phase" min="0" max="360" step="0.1" value="90"> °
+        </label>
+        <button class="ghost calc-run" id="calc-info-run">计算</button>
+      </div>
+      <div class="calc-table-wrap">
+        <table class="event-table calc-table">
+          <colgroup id="calc-cols"></colgroup>
+          <thead>
+            <tr>
+              <th data-col="time">时间</th>
+              <th data-col="age">月龄</th>
+              <th data-col="illumination">照明度</th>
+              <th data-col="azimuth">方位角</th>
+              <th data-col="altitude">高度</th>
+              <th data-col="libration">天平动</th>
+              <th data-col="diameter">角直径（角分）</th>
+              <th class="calc-colong" id="calc-colong-head" data-col="colongitude" hidden>余经度</th>
+            </tr>
+          </thead>
+          <tbody id="calc-rows"></tbody>
+        </table>
+      </div>
+      <div class="calc-summary" id="calc-summary">—</div>
+      <details class="calc-landform" id="calc-landform">
+        <summary>地貌观测窗口</summary>
+        <div class="feature-toolbar calc-landform-controls">
+          <label>地貌
+            <input type="text" id="calc-landform-name" list="calc-landform-options" autocomplete="off" title="按中英文名查找有直径的地貌">
+            <datalist id="calc-landform-options"></datalist>
+          </label>
+          <label class="calc-mark-pick">手动标注点
+            <select id="calc-mark" title="按标注点的月面经纬度计算观测窗口"></select>
+          </label>
+          <span class="calc-mark-coord" id="calc-mark-coord" hidden></span>
+          <label id="calc-mark-diameter-label" hidden title="留空时使用太阳高度 3°～12°；填写后按直径匹配">
+            直径 <input type="number" id="calc-mark-diameter" placeholder="可选" min="0" step="any"> km
+          </label>
+          <label>开始 <input type="datetime-local" id="calc-landform-start"></label>
+          <label>结束 <input type="datetime-local" id="calc-landform-end"></label>
+          <button class="ghost mini" id="calc-landform-run">计算窗口</button>
+          <div class="feature-time-steps" role="group" aria-label="时间步长">
+            <span>时间步长</span>
+            <button class="ghost mini" data-nudge="-1M" data-range="calc-landform">-1M</button>
+            <button class="ghost mini" data-nudge="-1d" data-range="calc-landform">-1d</button>
+            <button class="ghost mini" data-nudge="-1h" data-range="calc-landform">-1h</button>
+            <button class="ghost mini" data-nudge="-1m" data-range="calc-landform">-1m</button>
+            <button class="ghost mini" data-nudge="+1m" data-range="calc-landform">+1m</button>
+            <button class="ghost mini" data-nudge="+1h" data-range="calc-landform">+1h</button>
+            <button class="ghost mini" data-nudge="+1d" data-range="calc-landform">+1d</button>
+            <button class="ghost mini" data-nudge="+1M" data-range="calc-landform">+1M</button>
+          </div>
+        </div>
+        <div class="calc-summary" id="calc-landform-summary" role="status">—</div>
+        <div class="calc-landform-results" id="calc-landform-results" hidden>
+          <table class="event-table">
+            <thead><tr><th>开始</th><th>结束</th><th>月面</th><th>太阳高度</th><th>月亮高度</th></tr></thead>
+            <tbody id="calc-landform-rows"></tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+  </div>
+</div>
+
 <div class="sky-backdrop" id="experiment-backdrop" hidden>
-  <div class="sky-window experiment-window" id="experiment-window" role="dialog"
+  <div class="sky-window experiment-window workspace-feature-window" id="experiment-window" role="dialog"
        aria-modal="true" aria-labelledby="experiment-heading">
     <!-- 八个边框手柄：四条边、四个角，都可以拖动改窗口大小。 -->
     <div class="sky-resize" data-sky-resize="n"></div>
@@ -1928,17 +2106,14 @@
            title="拖动标题栏移动窗口；拖动四边或四角改变大小">实验功能
         <span class="en">Lab</span></div>
       <div class="sky-head-tools">
-        <span class="sky-badge" id="experiment-badge">月面点</span>
         <button class="ghost" id="experiment-reset-view"
                 title="把两轴范围恢复到自动适配（也可双击左图）">坐标复位</button>
-        <button class="ghost icon" id="experiment-close" title="关闭实验功能" aria-label="关闭">×</button>
+        <button class="ghost icon" id="experiment-close" title="关闭特色功能" aria-label="关闭">×</button>
       </div>
     </header>
     <div class="experiment-tabs" role="tablist" aria-label="实验功能">
       <button class="tab" id="experiment-tab-sun" data-experiment-tab="sun"
               role="tab" aria-selected="true" aria-pressed="true">月面点太阳高度</button>
-      <button class="tab" id="experiment-tab-calc" data-experiment-tab="calc"
-              role="tab" aria-selected="false" aria-pressed="false">计算器</button>
       <button class="tab" id="experiment-tab-birthday" data-experiment-tab="birthday"
               role="tab" aria-selected="false" aria-pressed="false">生日那天的月亮</button>
       <button class="tab" id="experiment-tab-naked" data-experiment-tab="naked"
@@ -1947,7 +2122,7 @@
 
     <section class="experiment-pane" id="experiment-pane-sun" role="tabpanel"
              aria-labelledby="experiment-tab-sun">
-      <div class="sky-controls experiment-controls experiment-row-primary">
+      <div class="feature-toolbar">
         <label>月面经度 °E
           <input type="number" id="experiment-lon" value="0" step="0.01">
         </label>
@@ -1962,9 +2137,8 @@
         <!-- 太阳高度筛选: the calculation itself is behind the button, so a
              reader can set the range without launching a request on every
              keystroke. -->
-        <span class="experiment-divider" aria-hidden="true"></span>
         <span class="experiment-alt-filter">
-          <span class="experiment-filter-label">太阳高度范围：</span>
+          <span class="experiment-filter-label">太阳高度范围</span>
           <input type="number" id="experiment-filter-min" value="-90"
                  min="-90" max="90" step="0.1">
           <span class="experiment-filter-dash">–</span>
@@ -1974,27 +2148,19 @@
           <button class="ghost experiment-filter" id="experiment-filter"
                   title="按时间范围与太阳高度范围计算筛选结果">筛选</button>
         </span>
-      </div>
-      <div class="sky-controls experiment-controls experiment-row-time">
-        <label>开始
-          <input type="datetime-local" id="experiment-start" step="60">
-        </label>
-        <label>结束
-          <input type="datetime-local" id="experiment-end" step="60">
-        </label>
-        <button class="ghost mini" id="experiment-from-main" title="同步主界面的日期与时刻">取主界面时刻</button>
-        <button class="ghost mini" id="experiment-to-main"
-                title="把右侧表格里选中那一行的时间设为主界面时间">同步选中时间到主界面</button>
-        <button class="ghost mini" id="experiment-step-toggle"
-                aria-expanded="false" title="展开或收起时间步长">时间步长</button>
-        <button class="ghost mini" id="experiment-range-toggle"
-                aria-expanded="false" title="展开或收起坐标轴范围">坐标</button>
-      </div>
-      <div class="experiment-range-bar">
-        <!-- 时间步长 is the same ladder of nudge buttons the curve window uses:
-             month/day/hour/minute, both directions.  It moves the whole range,
-             so the sampling interval stays a detail of the calculation. -->
-        <span class="experiment-step-wrap" id="experiment-step-wrap" hidden>
+        <div class="feature-time-fields">
+          <label>开始
+            <input type="datetime-local" id="experiment-start" step="60">
+          </label>
+          <label>结束
+            <input type="datetime-local" id="experiment-end" step="60">
+          </label>
+          <button class="ghost mini" id="experiment-from-main" title="同步主界面的日期与时刻">取主界面时刻</button>
+          <button class="ghost mini" id="experiment-to-main"
+                  title="把右侧表格里选中那一行的时间设为主界面时间">同步选中时间到主界面</button>
+        </div>
+        <div class="feature-time-steps" id="experiment-step-wrap" role="group" aria-label="时间步长">
+          <span>时间步长</span>
           <button class="ghost mini" data-nudge="-1M" data-range="experiment"
                   title="整个范围往前一个月">-1M</button>
           <button class="ghost mini" data-nudge="-1d" data-range="experiment"
@@ -2011,7 +2177,11 @@
                   title="整个范围往后一天">+1d</button>
           <button class="ghost mini" data-nudge="+1M" data-range="experiment"
                   title="整个范围往后一个月">+1M</button>
-        </span>
+        </div>
+        <button class="ghost mini" id="experiment-range-toggle"
+                aria-expanded="false" title="展开或收起坐标轴范围">坐标</button>
+      </div>
+      <div class="experiment-range-bar" id="experiment-range-bar" hidden>
         <!-- 坐标 is the same idea as the curve window's limits panel: X and Y
              limits, reverse axes and apply.  The reset itself sits in the
              window's top-right, where it is reachable without opening this
@@ -2045,11 +2215,11 @@
         </span>
       </div>
       <div class="experiment-body">
-        <div class="experiment-plot">
+        <div class="experiment-plot" title="拖动平移，滚轮缩放，双击复位坐标">
           <canvas id="experiment-canvas"></canvas>
           <div class="sky-empty" id="experiment-empty" hidden>—</div>
         </div>
-        <div class="experiment-table-wrap">
+        <div class="experiment-table-wrap" title="点击表格一行，在图上标出该时刻">
           <table class="event-table experiment-table">
             <thead>
               <tr>
@@ -2066,133 +2236,12 @@
       </div>
       <footer class="sky-foot">
         <span id="experiment-summary">—</span>
-        <span class="sky-hint">点击表格一行在左图标记 · 拖动平移 · 滚轮缩放 · 拖动边框调范围 · 双击复位 · 绿线为地平线 · 高度为月面当地地平线以上的角度 · 方位角自当地北向东</span>
       </footer>
     </section>
 
-    <section class="experiment-pane experiment-calc" id="experiment-pane-calc"
-             role="tabpanel" aria-labelledby="experiment-tab-calc" hidden>
-      <div class="calc-top">
-        <label>观测时间
-          <input type="datetime-local" id="calc-when" step="60">
-        </label>
-        <label>纬度 °N
-          <input type="number" id="calc-lat" value="30" step="0.0001">
-        </label>
-        <label>经度 °E
-          <input type="number" id="calc-lon" value="120" step="0.0001">
-        </label>
-        <label class="calc-mark-pick">手动标注点
-          <select id="calc-mark" title="读取主界面手动标注点的月面经纬度；不改变观测点"></select>
-        </label>
-        <span class="calc-mark-coord" id="calc-mark-coord" hidden></span>
-        <button class="ghost mini" id="calc-from-main"
-                title="把观测时间设为主界面当前时间">同步主界面时间</button>
-        <button class="ghost mini" id="calc-to-main" disabled
-                title="把结果表选中行的时间设为主界面时间">同步选中时间到主界面</button>
-        <button class="ghost calc-run" id="calc-info-run">计算</button>
-      </div>
-      <div class="calc-body" id="calc-body">
-        <div class="calc-left">
-          <div class="calc-phase">
-            <canvas id="calc-phase-canvas" width="72" height="72"></canvas>
-            <div class="calc-phase-text">
-              <b id="calc-phase-name">月相</b>
-              <span id="calc-phase-age">—</span>
-              <span id="calc-phase-lunar">—</span>
-            </div>
-          </div>
-          <dl class="readout calc-readout" id="calc-moon-info">
-            <dt><span class="zh">月相</span><span class="en">Phase</span></dt><dd id="calc-mi-phase-name">—</dd>
-            <dt id="calc-mi-eclipse-dt" hidden><span class="zh">月食</span><span class="en">Eclipse</span></dt>
-            <dd id="calc-mi-eclipse-dd" hidden>—</dd>
-            <dt><span class="zh">照亮比例</span><span class="en">Illumination</span></dt><dd><i class="ref" title="站心：从观测地看"><span class="zh">站</span><span class="en">T</span></i><span id="calc-mi-illum">—</span></dd>
-            <dt><span class="zh">相位角</span><span class="en">Phase angle</span></dt><dd><i class="ref" title="站心：从观测地看"><span class="zh">站</span><span class="en">T</span></i><span id="calc-mi-phase">—</span></dd>
-            <dt><span class="zh">月龄</span><span class="en">Age</span></dt><dd id="calc-mi-age">—</dd>
-            <dt><span class="zh">天平动</span><span class="en">Libration</span></dt><dd id="calc-mi-lib">—</dd>
-            <dt><span class="zh">日下点</span><span class="en">Sub-solar</span></dt><dd id="calc-mi-subsolar">—</dd>
-            <dt><span class="zh">余经度</span><span class="en">Colongitude</span></dt><dd id="calc-mi-colong">—</dd>
-            <dt><span class="zh">地心距</span><span class="en">Distance</span></dt><dd id="calc-mi-dist"><i class="ref ref-geo" title="地心：从地心看"><span class="zh">地</span><span class="en">G</span></i><span id="calc-mi-dist-geo">—</span> / <i class="ref" title="站心：从观测地看"><span class="zh">站</span><span class="en">T</span></i><span id="calc-mi-dist-topo">—</span> km</dd>
-            <dt><span class="zh">视直径</span><span class="en">Angular size</span></dt><dd id="calc-mi-diam">—</dd>
-            <dt><span class="zh">视半径</span><span class="en">Angular radius</span></dt><dd id="calc-mi-rad">—</dd>
-            <dt><span class="zh">高度</span><span class="en">Altitude</span></dt><dd id="calc-mi-alt">—</dd>
-            <dt><span class="zh">方位角</span><span class="en">Azimuth</span></dt><dd id="calc-mi-az">—</dd>
-            <dt><span class="zh">赤经</span><span class="en">Right ascension</span></dt><dd id="calc-mi-ra">—</dd>
-            <dt><span class="zh">赤纬</span><span class="en">Declination</span></dt><dd id="calc-mi-dec">—</dd>
-            <dt><span class="zh">与太阳距角</span><span class="en">Elongation</span></dt><dd id="calc-mi-elong">—</dd>
-            <dt><span class="zh">太阳高度</span><span class="en">Sun altitude</span></dt><dd id="calc-mi-sunalt">—</dd>
-            <dt><span class="zh">地照</span><span class="en">Earthshine</span></dt><dd id="calc-mi-earth">—</dd>
-            <dt><span class="zh">轨道速度</span><span class="en">Velocity</span></dt><dd id="calc-mi-vel">—</dd>
-            <dt><span class="zh">光行时</span><span class="en">Light time</span></dt><dd id="calc-mi-light">—</dd>
-            <dt class="sep"><span class="zh">月出</span><span class="en">Moonrise</span></dt><dd id="calc-mi-rise">—</dd>
-            <dt><span class="zh">中天</span><span class="en">Transit</span></dt><dd id="calc-mi-transit">—</dd>
-            <dt><span class="zh">中天高度</span><span class="en">Transit alt</span></dt><dd id="calc-mi-transit-alt">—</dd>
-            <dt><span class="zh">月落</span><span class="en">Moonset</span></dt><dd id="calc-mi-set">—</dd>
-            <dt><span class="zh">下次月出</span><span class="en">Next rise</span></dt><dd id="calc-mi-nextrise">—</dd>
-          </dl>
-        </div>
-        <div class="calc-splitter" id="calc-splitter"
-             title="拖动调整左右栏宽度"></div>
-        <div class="calc-right">
-          <div class="calc-query">
-            <select id="calc-scope" title="上一次 / 下一次 不配合时间段；过去 / 未来 需要时间段">
-              <option value="previous">上一次</option>
-              <option value="next" selected>下一次</option>
-              <option value="past">过去</option>
-              <option value="future">未来</option>
-            </select>
-            <input type="number" id="calc-span-value" value="1" min="1" max="52" step="1"
-                   title="时间段的长度">
-            <select id="calc-span-unit" title="时间段的单位">
-              <option value="week">周</option>
-              <option value="month">月</option>
-              <option value="year" selected>年</option>
-            </select>
-            <span class="calc-word">内</span>
-            <select id="calc-target" title="要比较的月球量；高度角的最高/最低在余经度与观测时刻相同的月亮中挑选">
-              <option value="age" selected>月龄</option>
-              <option value="illumination">照明度</option>
-              <option value="libration">天平动</option>
-              <option value="shadow">阴影带</option>
-              <option value="altitude">高度角</option>
-            </select>
-            <select id="calc-mode" title="匹配方式">
-              <option value="same" selected>相同</option>
-              <option value="similar">相似</option>
-              <option value="highest">最高</option>
-              <option value="lowest">最低</option>
-            </select>
-            <span class="calc-word">的时间</span>
-            <label class="calc-error" id="calc-error-label" title="相似检索的允许误差">误差
-              <input type="number" id="calc-error" value="1" min="0" step="0.1">
-              <span id="calc-error-unit">天</span>
-            </label>
-          </div>
-          <div class="calc-table-wrap">
-            <table class="event-table calc-table">
-              <colgroup id="calc-cols"></colgroup>
-              <thead>
-                <tr>
-                  <th data-col="time">时间</th>
-                  <th data-col="age">月龄</th>
-                  <th data-col="illumination">照明度</th>
-                  <th data-col="azimuth">方位角</th>
-                  <th data-col="altitude">高度</th>
-                  <th data-col="libration">天平动</th>
-                  <th data-col="diameter">角直径（角分）</th>
-                  <th class="calc-colong" id="calc-colong-head" data-col="colongitude" hidden>余经度</th>
-                </tr>
-              </thead>
-              <tbody id="calc-rows"></tbody>
-            </table>
-          </div>
-          <div class="calc-summary" id="calc-summary">—</div>
-        </div>
-      </div>
-    </section>
     <section class="experiment-pane experiment-birthday" id="experiment-pane-birthday"
              role="tabpanel" aria-labelledby="experiment-tab-birthday" hidden>
-      <div class="birthday-top">
+      <div class="feature-toolbar">
         <label>日期时间
           <input type="datetime-local" id="birthday-when" step="60">
         </label>
@@ -2207,9 +2256,18 @@
           <input type="number" id="birthday-error" value="0.5" min="0" max="10" step="0.1">
           <span>°</span>
         </label>
-        <button class="ghost calc-run" id="birthday-run">计算</button>
-      </div>
-      <div class="birthday-preview-controls">
+        <button class="primary calc-run" id="birthday-run">计算</button>
+        <div class="feature-time-steps" role="group" aria-label="时间步长">
+          <span>时间步长</span>
+          <button class="ghost mini" data-nudge="-1M" data-range="birthday">-1M</button>
+          <button class="ghost mini" data-nudge="-1d" data-range="birthday">-1d</button>
+          <button class="ghost mini" data-nudge="-1h" data-range="birthday">-1h</button>
+          <button class="ghost mini" data-nudge="-1m" data-range="birthday">-1m</button>
+          <button class="ghost mini" data-nudge="+1m" data-range="birthday">+1m</button>
+          <button class="ghost mini" data-nudge="+1h" data-range="birthday">+1h</button>
+          <button class="ghost mini" data-nudge="+1d" data-range="birthday">+1d</button>
+          <button class="ghost mini" data-nudge="+1M" data-range="birthday">+1M</button>
+        </div>
         <label>预览
           <select id="birthday-preview-px">
             <option value="480">480</option>
@@ -2277,7 +2335,7 @@
     <section class="experiment-pane experiment-naked" id="experiment-pane-naked"
              role="tabpanel" aria-labelledby="experiment-tab-naked" hidden>
     <div class="naked-eye-top">
-      <div class="naked-eye-controls">
+      <div class="feature-toolbar">
         <label>时间
           <input type="datetime-local" id="naked-eye-time" step="60">
         </label>
@@ -2288,6 +2346,17 @@
         </label>
         <button class="ghost mini" id="naked-eye-from-main"
                 title="把时间设为主界面当前时间">同步主界面时间</button>
+        <div class="feature-time-steps" role="group" aria-label="时间步长">
+          <span>时间步长</span>
+          <button class="ghost mini" data-nudge="-1M" data-range="naked-eye">-1M</button>
+          <button class="ghost mini" data-nudge="-1d" data-range="naked-eye">-1d</button>
+          <button class="ghost mini" data-nudge="-1h" data-range="naked-eye">-1h</button>
+          <button class="ghost mini" data-nudge="-1m" data-range="naked-eye">-1m</button>
+          <button class="ghost mini" data-nudge="+1m" data-range="naked-eye">+1m</button>
+          <button class="ghost mini" data-nudge="+1h" data-range="naked-eye">+1h</button>
+          <button class="ghost mini" data-nudge="+1d" data-range="naked-eye">+1d</button>
+          <button class="ghost mini" data-nudge="+1M" data-range="naked-eye">+1M</button>
+        </div>
         <label title="两个视点的总间距，单位是地球半径；2 等于地球直径">基线
           <input type="number" id="naked-eye-baseline" value="4"
                  min="2" max="20" step="0.5">
@@ -2308,7 +2377,7 @@
             <input type="number" id="naked-eye-kmpx" step="0.01" min="0" hidden>
           </span>
         </label>
-        <button class="gold naked-eye-generate" id="naked-eye-generate">生成图片</button>
+        <button class="primary naked-eye-generate" id="naked-eye-generate">生成图片</button>
       </div>
       <div class="naked-eye-info" id="naked-eye-info">
         <div class="naked-eye-info-row">
@@ -2396,10 +2465,47 @@
   </div>
 </div>
 
+<div class="event-backdrop" id="clair-editor-backdrop" hidden>
+  <div class="event-window" id="clair-editor" role="dialog" aria-modal="true"
+       aria-labelledby="clair-editor-heading">
+    <div class="event-resize" data-event-resize="n"></div>
+    <div class="event-resize" data-event-resize="s"></div>
+    <div class="event-resize" data-event-resize="e"></div>
+    <div class="event-resize" data-event-resize="w"></div>
+    <div class="event-resize" data-event-resize="ne"></div>
+    <div class="event-resize" data-event-resize="nw"></div>
+    <div class="event-resize" data-event-resize="se"></div>
+    <div class="event-resize" data-event-resize="sw"></div>
+    <header class="event-window-head" id="clair-editor-headbar">
+      <div class="event-window-heading" id="clair-editor-heading">Clair-Obscur Effects</div>
+      <div class="event-window-tools">
+        <button class="ghost event-tool" id="clair-editor-refresh" title="重新读取事件参数">刷新</button>
+        <button class="ghost event-tool" id="clair-editor-restore" title="将原生事件恢复为默认参数">还原</button>
+        <button class="ghost event-tool" id="clair-editor-clear" title="清空自定义新增事件">清空自定义</button>
+        <button class="ghost icon" id="clair-editor-close" aria-label="关闭">×</button>
+      </div>
+    </header>
+    <div class="event-window-body" id="clair-editor-body" tabindex="0"
+         role="region" aria-label="Clair-Obscur Effects 参数表">
+      <table class="event-table clair-editor-table">
+        <thead><tr id="clair-editor-head"></tr></thead>
+        <tbody id="clair-editor-rows"></tbody>
+      </table>
+    </div>
+    <footer class="event-window-foot clair-editor-foot">
+      <button class="ghost mini" id="clair-editor-add">新增事件</button>
+      <span id="clair-editor-status" role="status"></span>
+      <button class="primary mini" id="clair-editor-save">保存</button>
+    </footer>
+  </div>
+</div>
+
+<div id="resolution-toast" role="status" hidden></div>
+
 <div class="confirm-backdrop" id="disk-generate-modal" hidden>
   <div class="confirm-box" role="dialog" aria-modal="true"
        aria-labelledby="disk-generate-title">
-    <h3 id="disk-generate-title">生成全月面</h3>
+    <h3 id="disk-generate-title">高分辨率全月面</h3>
     <p id="disk-generate-copy">—</p>
     <div class="confirm-actions">
       <button class="ghost" id="disk-generate-cancel">取消</button>

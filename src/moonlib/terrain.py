@@ -1121,8 +1121,8 @@ def _downsample_band_stream(
                 blocks = stacked.reshape(factor, width // factor, factor)
             reduced_rows.append(blocks.mean(axis=(0, 2)).astype(np.float32, copy=False))
             pending = []
-            if index % step == 0:
-                report(index / float(source_height))
+        if index % step == 0:
+            report(index / float(source_height))
     report(1.0)
     return np.stack(reduced_rows, axis=0)
 
@@ -2327,6 +2327,11 @@ class TerrainTile:
     top_resolution: Optional[Tuple[int, int]] = None
     top_count: int = 0
     n_top_faces: int = 0
+    texture_grid_uv: bool = False
+    #: A clipped surface retains the original raster and supplies its own UVs.
+    top_uv: Optional[np.ndarray] = None
+    #: The indexed floor triangles at the end of the clipped tile's faces.
+    floor_face_count: int = 0
 
     @property
     def n_vertices(self) -> int:
@@ -2409,7 +2414,7 @@ class TerrainTile:
                 "textured top grid."
             )
         nx, ny = (int(value) for value in self.top_resolution)
-        if nx * ny != self.top_count:
+        if self.top_uv is None and nx * ny != self.top_count:
             raise TerrainDataError(
                 "GLB top grid does not match the tile's top vertex count."
             )
@@ -2424,35 +2429,52 @@ class TerrainTile:
         # right-handed: (x, z, -y) is a proper rotation, and Blender's importer
         # turns it back into (x, y, z) on import.
         top_gltf = np.stack([top[:, 0], top[:, 2], -top[:, 1]], axis=1)
-        x = top[:, 0].reshape(ny, nx)
-        y = top[:, 1].reshape(ny, nx)
-        z = top[:, 2].reshape(ny, nx)
-        dx = (float(np.max(x)) - float(np.min(x))) / max(1, nx - 1)
-        dy = (float(np.max(y)) - float(np.min(y))) / max(1, ny - 1)
-        if dx > 0.0 and dy > 0.0:
-            dz_dy, dz_dx = np.gradient(z, dy, dx)
-        else:  # pragma: no cover - a degenerate grid cannot get here
-            dz_dx = np.zeros_like(z)
-            dz_dy = np.zeros_like(z)
-        normal = np.stack([-dz_dx, -dz_dy, np.ones_like(z)], axis=-1)
-        normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
-        normal_gltf = np.stack(
-            [normal[..., 0], normal[..., 2], -normal[..., 1]], axis=-1
-        ).reshape(-1, 3)
-        x_min, x_max = float(np.min(x)), float(np.max(x))
-        y_min, y_max = float(np.min(y)), float(np.max(y))
-        u = (x - x_min) / max(x_max - x_min, 1e-12)
-        # glTF/Blender's texture origin is the top-left of the image; the
-        # texture is flipped below so row 0 is north and v=0 is north.
-        v = 1.0 - (y - y_min) / max(y_max - y_min, 1e-12)
-        uv = np.stack([u.ravel(), v.ravel()], axis=1)
+        if self.top_uv is not None:
+            uv = np.asarray(self.top_uv, dtype=np.float64)
+            if uv.shape != (self.top_count, 2):
+                raise TerrainDataError("GLB texture coordinates do not match the top vertices.")
+            triangles = top_gltf[top_faces]
+            area_normal = np.cross(triangles[:, 1] - triangles[:, 0],
+                                   triangles[:, 2] - triangles[:, 0])
+            normal_gltf = np.zeros_like(top_gltf)
+            for indices in top_faces.T:
+                np.add.at(normal_gltf, indices, area_normal)
+            lengths = np.linalg.norm(normal_gltf, axis=1)
+            good = lengths > 0.0
+            normal_gltf[good] /= lengths[good, None]
+            normal_gltf[~good] = (0.0, 1.0, 0.0)
+        else:
+            x = top[:, 0].reshape(ny, nx)
+            y = top[:, 1].reshape(ny, nx)
+            z = top[:, 2].reshape(ny, nx)
+            dx = (float(np.max(x)) - float(np.min(x))) / max(1, nx - 1)
+            dy = (float(np.max(y)) - float(np.min(y))) / max(1, ny - 1)
+            if dx > 0.0 and dy > 0.0:
+                dz_dy, dz_dx = np.gradient(z, dy, dx)
+            else:  # pragma: no cover - a degenerate grid cannot get here
+                dz_dx = np.zeros_like(z)
+                dz_dy = np.zeros_like(z)
+            normal = np.stack([-dz_dx, -dz_dy, np.ones_like(z)], axis=-1)
+            normal /= np.linalg.norm(normal, axis=-1, keepdims=True)
+            normal_gltf = np.stack(
+                [normal[..., 0], normal[..., 2], -normal[..., 1]], axis=-1
+            ).reshape(-1, 3)
+            x_min, x_max = float(np.min(x)), float(np.max(x))
+            y_min, y_max = float(np.min(y)), float(np.max(y))
+            u = (x - x_min) / max(x_max - x_min, 1e-12)
+            # Match the texture's first row to glTF's top-left origin.
+            v = 1.0 - (y - y_min) / max(y_max - y_min, 1e-12)
+            if self.texture_grid_uv:
+                u, v = np.meshgrid(np.linspace(0.0, 1.0, nx), np.linspace(1.0, 0.0, ny))
+            uv = np.stack([u.ravel(), v.ravel()], axis=1)
         texture = self.texture
         if (texture is None or np.asarray(texture).shape[:2] != (ny, nx)):
             texture = np.full((ny, nx, 3), 0.52, dtype=np.float64)
         texture = np.asarray(texture, dtype=np.float64)[..., :3][::-1]
         png = _png_rgb8(_srgb_u8(texture))
 
-        base = vertices[base_faces] * 0.001
+        walls = base_faces[:-self.floor_face_count] if self.floor_face_count else base_faces
+        base = vertices[walls] * 0.001
         base_gltf = np.stack([base[..., 0], base[..., 2], -base[..., 1]], axis=-1)
         base_normal = np.cross(
             base_gltf[:, 1] - base_gltf[:, 0],
@@ -2466,6 +2488,21 @@ class TerrainTile:
         base_normals = np.ascontiguousarray(
             np.repeat(base_normal, 3, axis=0), dtype=np.float32
         )
+        base_indices = None
+        if self.floor_face_count:
+            # Each wall keeps its flat normals; every floor triangle can use
+            # the same indexed vertex where it meets another floor triangle.
+            floor = base_faces[-self.floor_face_count:]
+            floor_used, floor_indices = np.unique(floor.ravel(), return_inverse=True)
+            floor_positions = (vertices[floor_used][:, [0, 2, 1]]
+                               * [0.001, 0.001, -0.001]).astype(np.float32)
+            floor_normals = np.broadcast_to(
+                np.array([0.0, -1.0, 0.0], dtype=np.float32), floor_positions.shape)
+            base_indices = np.concatenate((
+                np.arange(len(base_positions)), floor_indices + len(base_positions)
+            )).astype(np.uint32)
+            base_positions = np.concatenate((base_positions, floor_positions))
+            base_normals = np.concatenate((base_normals, floor_normals))
         top_positions = np.ascontiguousarray(top_gltf, dtype=np.float32)
         top_normals = np.ascontiguousarray(normal_gltf, dtype=np.float32)
         top_uvs = np.ascontiguousarray(uv, dtype=np.float32)
@@ -2537,6 +2574,16 @@ class TerrainTile:
         base_normal_accessor = add_accessor(
             base_normal_view, 5126, len(base_normals), "VEC3"
         )
+        base_primitive = {
+            "attributes": {"POSITION": base_position_accessor, "NORMAL": base_normal_accessor},
+            "material": 1,
+            "mode": 4,
+        }
+        if base_indices is not None:
+            base_index_view = add_view(base_indices.tobytes(), 34963)
+            base_primitive["indices"] = add_accessor(
+                base_index_view, 5125, int(base_indices.size), "SCALAR"
+            )
 
         document: Dict[str, Any] = {
             "asset": {
@@ -2565,14 +2612,7 @@ class TerrainTile:
                         "material": 0,
                         "mode": 4,
                     },
-                    {
-                        "attributes": {
-                            "POSITION": base_position_accessor,
-                            "NORMAL": base_normal_accessor,
-                        },
-                        "material": 1,
-                        "mode": 4,
-                    },
+                    base_primitive,
                 ],
             }],
             "materials": [
@@ -3009,6 +3049,7 @@ def open_region(
 #: of the file name.  Detecting from the TIFF sample format covers the rest.
 _KNOWN_DEM_SCALES = (
     ("LDEM_118m", 0.5 / 1000.0),      # USGS global LOLA: int16, half-metres
+    ("ldem_128", 0.5 / 1000.0),       # PDS LOLA GDR or a 128 ppd LOLA derivative
     ("ldem_512", 0.5 / 1000.0),       # PDS LOLA GDR stitched by tools/fetch_lola_512.py
     # The global mosaic written by tools/fetch_sldem_512.py is quantised to the
     # same int16 half-metre convention as the LOLA products.  The original PDS

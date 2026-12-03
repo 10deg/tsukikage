@@ -273,11 +273,15 @@ def marker_shape(item: Any, font_px: float, rim_drawn: bool = True
     MoonLabeler draws a small dot -- about 6 % of the type, never under two
     pixels -- with a hairline rim at most; a landing site is a crosshair; and a
     feature whose rim is already on the picture gets no locator at all, because
-    the circle is the marker.  ``("dot" | "cross", radius, line width)`` or
+    the circle is the marker.  ``("dot" | "cross" | "triangle", radius, line width)`` or
     ``None`` for no locator.  This mirrors ``markerShape()`` in ``app.js``; an
     animation that drew a different locator from the page would be a different
     map from the one on screen.
     """
+    if getattr(item, "feature_class", "") in ("mons", "dorsum"):
+        if rim_drawn and (getattr(item, "outline_path", None) or getattr(item, "outline", None)):
+            return None
+        return "triangle", max(3.0, font_px * 0.18), 0.0
     if rim_drawn and getattr(item, "outline", None) and not getattr(item, "highlight", False):
         return None
     if getattr(item, "feature_class", "") == "statio":
@@ -375,14 +379,24 @@ def paint_annotation_plan(
     # Rims first, so a marker or a name is never hidden by its own outline --
     # the same order paintLabels() uses on the page.
     rim_drawn = rim_style != "none" and rim_width > 0.0
+    outlined = set()
     if rim_drawn:
         for item in plan.items:
             outline = getattr(item, "outline", None)
-            if not outline:
+            if item.feature_class in ("mons", "dorsum"):
+                if not ink.get("mountain_outlines", True):
+                    continue
+                if not (item.outline_closed or ink.get("linear_outlines", True)):
+                    continue
+                outline = item.outline_path or outline
+            if not outline or len(outline) < 2:
                 continue
+            outlined.add(id(item))
             lit = bool(getattr(item, "illuminated", True))
             draw = draws[lit]
             points = [(float(x), float(y)) for x, y in outline]
+            if getattr(item, "outline_closed", False) and points[0] != points[-1]:
+                points.append(points[0])
             # A dark pass for contrast over bright highlands, then the class
             # colour on top; the page draws the same two passes.
             _dashed_line(draw, points, (12, 14, 20, 140),
@@ -402,7 +416,7 @@ def paint_annotation_plan(
         # that lost its caption to the budget -- keeps the dot.
         if getattr(item, "region", False) and item.labelled and not item.leader:
             continue
-        shape = marker_shape(item, font_px, rim_drawn)
+        shape = marker_shape(item, font_px, id(item) in outlined)
         if shape is None:
             continue
         lit = bool(getattr(item, "illuminated", True))
@@ -415,6 +429,14 @@ def paint_annotation_plan(
                       fill=colour, width=width)
             draw.line([(item.x, item.y - radius), (item.x, item.y + radius)],
                       fill=colour, width=width)
+            continue
+        if kind == "triangle":
+            points = [(item.x, item.y - radius),
+                      (item.x + radius, item.y + 0.7 * radius),
+                      (item.x - radius, item.y + 0.7 * radius)]
+            draw.polygon(points, fill=colour,
+                         outline=marker_stroke if marker_stroke_px >= 0.6 else None,
+                         width=max(1, int(round(marker_stroke_px))))
             continue
         box = [item.x - radius, item.y - radius, item.x + radius, item.y + radius]
         draw.ellipse(box, fill=colour)

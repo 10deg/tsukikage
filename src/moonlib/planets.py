@@ -32,10 +32,12 @@ import numpy as np
 
 from .errors import MoonlibError
 from .frames import (
-    apparent_position,
+    _topocentric_from_site,
+    angular_separation,
     az_el,
     body_fixed_from_j2000,
-    observer_j2000,
+    earth_fixed_frame,
+    observer_bf,
     topocentric_vector,
 )
 from .kernels import body_radii_km
@@ -158,37 +160,23 @@ def planet_angular_diameter_arcsec(
 # ---------------------------------------------------------------------------
 # Moon-planet geometry
 # ---------------------------------------------------------------------------
-def _topocentric(body: str, et: float, observer_pos: np.ndarray) -> np.ndarray:
-    """J2000 topocentric vector to *body*, given the observer's J2000 position."""
-    return apparent_position(body, float(et)) - observer_pos
-
-
 def _separation_deg(
     planet_body: str,
     et: float,
-    observer: Observer,
-    observer_pos: np.ndarray,
+    site: np.ndarray,
 ) -> Tuple[float, float, float]:
     """Moon-planet centre separation, moon distance, planet distance (deg, km)."""
-    moon = _topocentric("MOON", et, observer_pos)
-    other = _topocentric(planet_body, et, observer_pos)
-    cos = float(np.dot(moon, other)) / max(
-        float(np.linalg.norm(moon) * np.linalg.norm(other)), 1e-30
-    )
-    angle = math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+    frame = earth_fixed_frame(et)
+    moon, _ = _topocentric_from_site("MOON", et, site, frame)
+    other, _ = _topocentric_from_site(planet_body, et, site, frame)
+    angle = math.degrees(angular_separation(moon, other))
     return angle, float(np.linalg.norm(moon)), float(np.linalg.norm(other))
 
 
 def planet_moon_separation_deg(key: str, et: float, observer: Observer) -> float:
     """Apparent centre-to-centre Moon-planet separation, in degrees."""
     item = planet(key)
-    return _separation_deg(
-        item.position_body, et, observer, _observer_position(et, observer)
-    )[0]
-
-
-def _observer_position(et: float, observer: Observer) -> np.ndarray:
-    return observer_j2000(float(et), observer)
+    return _separation_deg(item.position_body, et, observer_bf(observer))[0]
 
 
 @dataclass(frozen=True)
@@ -220,16 +208,14 @@ def _moon_radius_deg(distance_km: float) -> float:
 
 def _find_contacts(
     item: Planet,
-    observer: Observer,
+    site: np.ndarray,
     minimum_et: float,
     planet_radius_deg: float,
     half_width: float,
 ) -> Tuple[float, float]:
     """First and last contact around *minimum_et*, by bisection on the excess."""
     def excess(et: float) -> float:
-        separation, moon_distance, _ = _separation_deg(
-            item.position_body, et, observer, _observer_position(et, observer)
-        )
+        separation, moon_distance, _ = _separation_deg(item.position_body, et, site)
         return separation - (
             _moon_radius_deg(moon_distance) + planet_radius_deg
         )
@@ -288,24 +274,18 @@ def find_planet_conjunctions(
     if len(times) < 3:
         return []
 
-    observer_positions = [
-        _observer_position(et, observer) for et in times
-    ]
+    site = observer_bf(observer)
+    frames = [earth_fixed_frame(et) for et in times]
     moon_vectors = [
-        _topocentric("MOON", et, position)
-        for et, position in zip(times, observer_positions)
+        _topocentric_from_site("MOON", et, site, frame)[0]
+        for et, frame in zip(times, frames)
     ]
     found: List[PlanetConjunction] = []
     for item in selected:
         separations: List[float] = []
-        for et, position, moon in zip(times, observer_positions, moon_vectors):
-            other = _topocentric(item.position_body, et, position)
-            cos = float(np.dot(moon, other)) / max(
-                float(np.linalg.norm(moon) * np.linalg.norm(other)), 1e-30
-            )
-            separations.append(
-                math.degrees(math.acos(max(-1.0, min(1.0, cos))))
-            )
+        for et, frame, moon in zip(times, frames, moon_vectors):
+            other, _ = _topocentric_from_site(item.position_body, et, site, frame)
+            separations.append(math.degrees(angular_separation(moon, other)))
         for index in range(1, len(times) - 1):
             if not (separations[index] <= separations[index - 1]
                     and separations[index] <= separations[index + 1]):
@@ -313,9 +293,7 @@ def find_planet_conjunctions(
             low, high = times[index - 1], times[index + 1]
 
             def objective(et: float, body: str = item.position_body) -> float:
-                return _separation_deg(
-                    body, et, observer, _observer_position(et, observer)
-                )[0]
+                return _separation_deg(body, et, site)[0]
 
             # Golden section on the separation over the bracketing interval.
             ratio = (math.sqrt(5.0) - 1.0) / 2.0
@@ -336,8 +314,7 @@ def find_planet_conjunctions(
                     f_d = objective(d)
             minimum_et = 0.5 * (a + b)
             separation, moon_distance, planet_distance = _separation_deg(
-                item.position_body, minimum_et, observer,
-                _observer_position(minimum_et, observer),
+                item.position_body, minimum_et, site
             )
             planet_radius = math.degrees(
                 math.asin(min(
@@ -361,7 +338,7 @@ def find_planet_conjunctions(
                 continue
             half_width = max(900.0, (high - low) * 0.5)
             first, last = _find_contacts(
-                item, observer, minimum_et, planet_radius, half_width
+                item, site, minimum_et, planet_radius, half_width
             )
             found.append(PlanetConjunction(
                 planet=item,

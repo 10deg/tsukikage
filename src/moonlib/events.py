@@ -70,14 +70,15 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from .clair_obscur import ClairObscurSpec, load_clair_obscur
 from .errors import MoonlibError
-from .frames import (az_el, direction_in_moon_frame, j2000_from_body_fixed,
-                     observer_bf)
+from .frames import (az_el, body_fixed_from_j2000, direction_in_moon_frame,
+                     j2000_from_body_fixed, lunar_fixed_frame, observer_zenith)
 from .kernels import kernel_session
 from .lunardate import chinese_lunar_date
 from .moon import geocentric_phase_angle_deg, moon_state
@@ -423,24 +424,6 @@ EVENT_KIND_ALIASES = {
 }
 
 
-def _diameter_text(radius_deg: float) -> str:
-    """The apparent diameter that goes with an angular radius, as ′ and ″.
-
-    The Moon's own size is the thing a reader compares between a supermoon and
-    a micromoon -- more than the distance that produced it -- so the events for
-    full moons report the diameter rather than leaving them to convert.
-    """
-    total_arcsec = 2.0 * float(radius_deg) * 3600.0
-    minutes = int(total_arcsec // 60.0)
-    seconds = total_arcsec - 60.0 * minutes
-    return f"{minutes}′ {seconds:04.1f}″"
-
-
-def _altitude_text(altitude_deg: float) -> str:
-    """Signed altitude, so a row below the horizon reads as negative."""
-    return f"高度 {float(altitude_deg):+.1f}°"
-
-
 def _moon_surface_brightness(
     magnitude: float, diameter_arcmin: float, illuminated_fraction: float
 ) -> Optional[float]:
@@ -511,7 +494,7 @@ class MoonEvent:
     when_utc: datetime
     #: Moon altitude at that instant for the observer, degrees.
     altitude_deg: float
-    #: Free text: the diameter, the eclipse magnitude, the altitude at transit.
+    #: Extra information without its own forecast column, such as eclipse magnitude.
     detail: str
     #: False when the Moon is below the horizon where the reader is.
     observable: bool
@@ -698,17 +681,10 @@ def _ecliptic_horizon_angle_deg(et: float, observer: Observer) -> float:
         nep = np.asarray(spice.mxv(
             spice.pxform("ECLIPJ2000", "J2000", float(et)), [0.0, 0.0, 1.0]
         ), dtype=float)
-        fixed = np.asarray(spice.mxv(
-            spice.pxform("J2000", "IAU_EARTH", float(et)), nep
-        ), dtype=float)
-        up = np.asarray(observer_bf(observer), dtype=float)
+        fixed = body_fixed_from_j2000(et) @ nep
     except Exception:
         return float("nan")
-    length = float(np.linalg.norm(up))
-    if not (length > 0.0):
-        return float("nan")
-    up = up / length
-    cosine = float(np.clip(abs(np.dot(fixed, up)), 0.0, 1.0))
+    cosine = float(np.clip(abs(np.dot(fixed, observer_zenith(observer))), 0.0, 1.0))
     return math.degrees(math.acos(cosine))
 
 
@@ -721,19 +697,10 @@ def _moon_axis_horizon_angle_deg(et: float, observer: Observer) -> float:
     zenith; a value near 0 is the "boat" Cheshire Moon.
     """
     try:
-        pole = np.asarray(spice.mxv(
-            spice.pxform("IAU_MOON", "J2000", float(et)), [0.0, 0.0, 1.0]
-        ), dtype=float)
-        fixed = np.asarray(j2000_from_body_fixed(float(et), "IAU_EARTH"),
-                           dtype=float)
-        up = np.asarray(fixed @ np.asarray(observer_bf(observer), dtype=float),
-                        dtype=float)
+        pole = j2000_from_body_fixed(et, lunar_fixed_frame(et))[:, 2]
+        up = j2000_from_body_fixed(et) @ observer_zenith(observer)
     except Exception:
         return float("nan")
-    length = float(np.linalg.norm(up))
-    if not (length > 0.0):
-        return float("nan")
-    up = up / length
     altitude = math.degrees(math.asin(float(np.clip(np.dot(pole, up), -1.0, 1.0))))
     # The axis is a line, so the elevation of either pole is the angle it makes
     # with the horizon plane: ±15° is 15°, not 75°.
@@ -795,8 +762,9 @@ def _altitude_windows(altitude_fn, start: float, end: float,
                     # The band's peak fell short of the tabulated best height
                     # (a high-latitude row can do this).  No best moment means
                     # no honest event; skip it rather than reporting an edge.
-                    continue
-                windows.append((root, finish, best))
+                    pass
+                else:
+                    windows.append((root, finish, best))
         previous = altitude
         moment = following
     return windows
@@ -846,8 +814,9 @@ def _altitude_windows_setting(
                     # The band's peak fell short of the tabulated best height
                     # (a high-latitude row can do this).  No best moment means
                     # no honest event; skip it rather than reporting an edge.
-                    continue
-                windows.append((root, finish, best))
+                    pass
+                else:
+                    windows.append((root, finish, best))
         previous = altitude
         moment = following
     return windows
@@ -923,16 +892,12 @@ def _xvl_events(observer: Observer, window) -> List[MoonEvent]:
             metrics["l_end_utc"] = None
             metrics["l_overlap"] = False
         moon_altitude = float(metrics["altitude_deg"])
-        minutes = (xv_finish - xv_root) / 60.0
         events.append(MoonEvent(
             kind="xvl",
             when_utc=to_utc(xv_best),
             altitude_deg=moon_altitude,
             title=title,
-            detail=(
-                f"持续 {minutes:.0f} min　"
-                f"{_altitude_text(moon_altitude)}　{note}"
-            ),
+            detail=note,
             observable=moon_altitude > 0.0,
             window_start_utc=to_utc(xv_root),
             window_end_utc=to_utc(xv_finish),
@@ -963,13 +928,12 @@ def _jewelled_handle_events(observer: Observer, window) -> List[MoonEvent]:
         metrics = event_metrics(observer, best)
         metrics["colongitude_deg"] = _xvl_colongitude_deg(best)
         moon_altitude = float(metrics["altitude_deg"])
-        minutes = (finish - root) / 60.0
         events.append(MoonEvent(
             kind="jewelled_handle",
             when_utc=to_utc(best),
             altitude_deg=moon_altitude,
             title="Jewelled handle",
-            detail=f"持续 {minutes:.0f} min　{_altitude_text(moon_altitude)}",
+            detail="",
             observable=moon_altitude > 0.0,
             window_start_utc=to_utc(root),
             window_end_utc=to_utc(finish),
@@ -999,13 +963,12 @@ def _eyes_of_clavius_events(observer: Observer, window) -> List[MoonEvent]:
         metrics = event_metrics(observer, best)
         metrics["colongitude_deg"] = _xvl_colongitude_deg(best)
         moon_altitude = float(metrics["altitude_deg"])
-        minutes = (finish - root) / 60.0
         events.append(MoonEvent(
             kind="eyes_of_clavius",
             when_utc=to_utc(best),
             altitude_deg=moon_altitude,
             title="Eyes of Clavius",
-            detail=f"持续 {minutes:.0f} min　{_altitude_text(moon_altitude)}",
+            detail="",
             observable=moon_altitude > 0.0,
             window_start_utc=to_utc(root),
             window_end_utc=to_utc(finish),
@@ -1016,14 +979,14 @@ def _eyes_of_clavius_events(observer: Observer, window) -> List[MoonEvent]:
 
 
 def _root_on_colongitude(lo: float, hi: float, low_deg: float,
-                         target_deg: float) -> float:
+                         target_deg: float, colongitude_at=_xvl_colongitude_deg) -> float:
     """The instant inside ``[lo, hi]`` where the offset from *low_deg* hits *target*.
 
     The bracket is short (one scan step, or one event window), so the shortest
     circular change from the value at *lo* is the right branch even when the
     colongitude wraps through 360.
     """
-    base = _xvl_colongitude_deg(lo)
+    base = colongitude_at(lo)
     base_offset = (base - low_deg) % 360.0
     # A bisection root can land a fraction of a second before the crossing, so
     # the modulo above returns 359.999… for what is really 0.  Pick the branch
@@ -1034,7 +997,7 @@ def _root_on_colongitude(lo: float, hi: float, low_deg: float,
         base_offset += 360.0
 
     def shifted(et: float) -> float:
-        value = _xvl_colongitude_deg(et)
+        value = colongitude_at(et)
         delta = ((value - base + 180.0) % 360.0) - 180.0
         return base_offset + delta - target_deg
 
@@ -1043,7 +1006,7 @@ def _root_on_colongitude(lo: float, hi: float, low_deg: float,
 
 def _colongitude_windows(start: float, end: float, low_deg: float,
                          high_deg: float,
-                         best_deg: float) -> List[Tuple[float, float, float]]:
+                         best_deg: float, *, colongitude_at=_xvl_colongitude_deg) -> List[Tuple[float, float, float]]:
     """``(start, end, best)`` for every passage through a colongitude range."""
     if end <= start + 60.0:
         return []
@@ -1056,29 +1019,29 @@ def _colongitude_windows(start: float, end: float, low_deg: float,
     step = 1800.0
     windows: List[Tuple[float, float, float]] = []
     moment = start
-    previous = (_xvl_colongitude_deg(moment) - low_deg) % 360.0
+    previous = (colongitude_at(moment) - low_deg) % 360.0
     while moment < end:
         following = min(moment + step, end)
-        value = (_xvl_colongitude_deg(following) - low_deg) % 360.0
+        value = (colongitude_at(following) - low_deg) % 360.0
         # The colongitude rises; an offset near 360 falling to near 0 is the
         # lower edge of the range.
         if previous > 180.0 and value < 180.0:
-            root = _root_on_colongitude(moment, following, low_deg, 360.0)
-            finish = None
+            root = _root_on_colongitude(moment, following, low_deg, 360.0, colongitude_at)
+            finish = end
+            best = None
             scan = root
-            scan_offset = (_xvl_colongitude_deg(scan) - low_deg) % 360.0
+            scan_offset = 0.0
             while scan < end:
                 nxt = min(scan + step, end)
-                offset = (_xvl_colongitude_deg(nxt) - low_deg) % 360.0
+                offset = (colongitude_at(nxt) - low_deg) % 360.0
+                if best is None and scan_offset < best_offset <= offset:
+                    best = _root_on_colongitude(scan, nxt, low_deg, best_offset, colongitude_at)
                 if scan_offset < span <= offset:
-                    finish = _root_on_colongitude(scan, nxt, low_deg, span)
+                    finish = _root_on_colongitude(scan, nxt, low_deg, span, colongitude_at)
                     break
                 scan_offset = offset
                 scan = nxt
-            if finish is None and scan_offset < span:
-                finish = end
-            if finish is not None and finish > root + 60.0:
-                best = _root_on_colongitude(root, finish, low_deg, best_offset)
+            if best is not None and finish > root + 60.0:
                 windows.append((root, finish, best))
         previous = value
         moment = following
@@ -1088,19 +1051,16 @@ def _colongitude_windows(start: float, end: float, low_deg: float,
 def _ray_event(observer: Observer, kind: str, title: str, root: float,
                finish: float, best: float,
                metrics: Dict[str, Any],
-               *, detail: Optional[str] = None) -> MoonEvent:
+               *, detail: str = "") -> MoonEvent:
     metrics = dict(metrics)
     metrics["colongitude_deg"] = _xvl_colongitude_deg(best)
     moon_altitude = float(metrics["altitude_deg"])
-    minutes = (finish - root) / 60.0
     return MoonEvent(
         kind=kind,
         when_utc=to_utc(best),
         altitude_deg=moon_altitude,
         title=title,
-        # 高度 already has its own forecast column; repeating it in the note
-        # makes every ray row carry the same number twice.
-        detail=detail or f"持续 {minutes:.0f} min",
+        detail=detail,
         observable=moon_altitude > 0.0,
         window_start_utc=to_utc(root),
         window_end_utc=to_utc(finish),
@@ -1158,7 +1118,8 @@ def _colongitude_event_list(observer: Observer, window) -> List[MoonEvent]:
 
 def _clair_altitude_windows(
     spec: ClairObscurSpec, observer: Observer, start: float, end: float,
-    *, colong_at: str = "best",
+    *, colong_at: str = "best", sun_direction=None,
+    colongitude_at=_xvl_colongitude_deg,
 ) -> List[Tuple[float, float, float]]:
     """The spec's solar-altitude windows, with its colongitude gate."""
     if (spec.lat is None or spec.lon is None
@@ -1168,7 +1129,10 @@ def _clair_altitude_windows(
     normal = _anchor_normal(spec.lon, spec.lat)
 
     def altitude(et: float) -> float:
-        return _sun_altitude_at(normal, et)
+        if sun_direction is None:
+            return _sun_altitude_at(normal, et)
+        cosine = float(np.dot(normal, sun_direction(et)))
+        return math.degrees(math.asin(max(-1.0, min(1.0, cosine))))
 
     low, high = sorted((float(spec.alt_start), float(spec.alt_end)))
     scanner = (_altitude_windows_setting if spec.direction == "set"
@@ -1190,7 +1154,7 @@ def _clair_altitude_windows(
             # on their best moment.  Keep both conventions available.
             moment = root if colong_at == "root" else best
             offset = abs(wrap_angle(
-                _xvl_colongitude_deg(moment) - float(spec.colong),
+                colongitude_at(moment) - float(spec.colong),
                 period=360.0))
             if offset > tolerance:
                 continue
@@ -1322,6 +1286,16 @@ def clair_obscur_events(
     all_specs = tuple(specs if specs is not None else load_clair_obscur())
     by_key = {spec.key: spec for spec in all_specs}
     events: List[MoonEvent] = []
+
+    @lru_cache(maxsize=16384)
+    def sun_direction(et: float):
+        return direction_in_moon_frame("SUN", float(et))
+
+    @lru_cache(maxsize=16384)
+    def colongitude_at(et: float) -> float:
+        x, y, _ = sun_direction(et)
+        return (90.0 - math.degrees(math.atan2(y, x))) % 360.0
+
     for spec in all_specs:
         if spec.incomplete:
             continue
@@ -1334,35 +1308,34 @@ def clair_obscur_events(
         kind = f"clair:{spec.key}"
         if spec.anchored:
             for root, finish, best in _clair_altitude_windows(
-                spec, observer, start, end,
+                spec, observer, start, end, sun_direction=sun_direction,
+                colongitude_at=colongitude_at,
             ):
                 metrics = event_metrics(observer, best)
                 metrics["clair_key"] = spec.key
                 metrics["clair_title"] = spec.title
-                metrics["colongitude_deg"] = _xvl_colongitude_deg(best)
-                # The event table already has an altitude column; keep the
-                # duration here and do not repeat the height in the note.
-                minutes = (finish - root) / 60.0
+                metrics["colongitude_deg"] = colongitude_at(best)
                 events.append(_ray_event(
                     observer, kind, spec.title, root, finish, best, metrics,
-                    detail=f"持续 {minutes:.0f} min",
                 ))
         else:
             for root, finish, best in _colongitude_windows(
                 start, end, float(spec.colong_start), float(spec.colong_end),
-                float(spec.colong_best),
+                float(spec.colong_best), colongitude_at=colongitude_at,
             ):
                 metrics = event_metrics(observer, best)
                 metrics["clair_key"] = spec.key
                 metrics["clair_title"] = spec.title
-                metrics["colongitude_deg"] = _xvl_colongitude_deg(best)
-                minutes = (finish - root) / 60.0
+                metrics["colongitude_deg"] = colongitude_at(best)
                 events.append(_ray_event(
                     observer, kind, spec.title, root, finish, best, metrics,
-                    detail=f"持续 {minutes:.0f} min",
                 ))
     events.sort(key=lambda event: event.when_utc)
-    return events
+    for event in events:
+        spec = by_key[event.kind.split(":", 1)[1]]
+        if spec.anchored:
+            event.metrics["anchor"] = {"lon": spec.lon, "lat": spec.lat}
+    return [_with_daylight(observer, event) for event in events]
 
 
 def _cheshire_moon_events(observer: Observer, window) -> List[MoonEvent]:
@@ -1378,7 +1351,7 @@ def _cheshire_moon_events(observer: Observer, window) -> List[MoonEvent]:
     if end <= start + 60.0:
         return []
     step = 1800.0
-    moments = np.arange(start, end + step, step)
+    moments = [*np.arange(start, end, step), end]
     heights = [_altitude(float(moment), observer)
                for moment in moments]
     threshold = 0.125
@@ -1402,6 +1375,8 @@ def _cheshire_moon_events(observer: Observer, window) -> List[MoonEvent]:
             continue
         rising = after > before
         metrics = event_metrics(observer, root)
+        if metrics["illumination_percent"] > 50.0:
+            continue
         metrics["ecliptic_horizon_angle_deg"] = ecliptic_angle
         metrics["moon_axis_horizon_angle_deg"] = axis_angle
         # The equatorial plane is perpendicular to the pole axis: when the
@@ -1416,15 +1391,7 @@ def _cheshire_moon_events(observer: Observer, window) -> List[MoonEvent]:
             when_utc=to_utc(root),
             altitude_deg=altitude,
             title="Cheshire Moon",
-            # The sidebar has no event-name column for this kind, so the detail
-            # line carries the facts a reader needs there; the table shows the
-            # same fields as columns.  No altitude note.
-            detail=(
-                f"{'月升' if rising else '月落'}　"
-                f"照亮 {float(metrics.get('illumination_percent') or 0.0):.1f}%　"
-                f"黄道 {ecliptic_angle:.1f}°　"
-                f"赤道 {90.0 - axis_angle:.1f}°"
-            ),
+            detail="",
             observable=True,
             metrics=metrics,
         ))
@@ -1516,22 +1483,25 @@ def _annual_extreme_events(observer: Observer, window) -> List[MoonEvent]:
         (PhaseKind.FULL_MOON, True, "最低满月"),
         (PhaseKind.LAST_QUARTER, True, "最低下弦月"),
     )
+    transits = {kind: [] for kind in PhaseKind}
+    for phase in find_phase_events(window):
+        transits[phase.kind].append(_transit(phase.et, observer))
+
     events: List[MoonEvent] = []
+    metrics_by_time = {}
     for kind, lowest, title in categories:
-        rows = []
-        for phase in find_phase_events(window, (kind,)):
-            height, transit = _transit(phase.et, observer)
-            rows.append((height, transit))
-        rows.sort(key=lambda row: row[0], reverse=not lowest)
-        for height, transit in rows[:ANNUAL_EXTREME_TOP]:
+        ranked = sorted(transits[kind], key=lambda row: row[0], reverse=not lowest)
+        for height, transit in ranked[:ANNUAL_EXTREME_TOP]:
+            if transit not in metrics_by_time:
+                metrics_by_time[transit] = event_metrics(observer, transit)
             events.append(MoonEvent(
                 kind="annual_extremes",
                 when_utc=to_utc(transit),
                 altitude_deg=height,
                 title=title,
-                detail=f"{title}　中天高度 {height:.1f}°",
+                detail="",
                 observable=height > 0.0,
-                metrics=event_metrics(observer, transit),
+                metrics=metrics_by_time[transit],
             ))
     events.sort(key=lambda event: event.when_utc)
     return events
@@ -1581,8 +1551,9 @@ def _with_daylight(observer: Observer, event: MoonEvent) -> MoonEvent:
     start = to_et(event.window_start_utc or event.when_utc)
     end = to_et(event.window_end_utc or event.when_utc)
     metrics = dict(event.metrics or {})
-    metrics["daylight_fraction"] = _daylight_fraction(observer, start, end)
     sun_altitude = _sun_altitude(when, observer)
+    metrics["daylight_fraction"] = (_daylight_fraction(observer, start, end)
+                                    if end > start else float(sun_altitude > 0.0))
     metrics["sun_altitude_deg"] = sun_altitude
     metrics["daylight"] = bool(sun_altitude > 0.0)
     return replace(event, metrics=metrics)
@@ -1601,7 +1572,7 @@ def _transit_altitude(et: float, observer: Observer) -> float:
     return _transit(et, observer)[0]
 
 
-def _principal_phase_events(observer: Observer, window) -> List[MoonEvent]:
+def _principal_phase_events(observer: Observer, window, wanted) -> List[MoonEvent]:
     """All four principal phases, plus super/mini moons and eclipses.
 
     Every one of them carries the Moon's apparent diameter and the altitude it
@@ -1613,52 +1584,44 @@ def _principal_phase_events(observer: Observer, window) -> List[MoonEvent]:
     the near or far band: several per year qualify, and the title is a range,
     not a ranking.
     """
+    extra_full = {"supermoon", "micromoon", "lunar_eclipse"}
+    kinds = [kind for kind in PhaseKind if kind.value in wanted or
+             (kind is PhaseKind.FULL_MOON and extra_full & wanted)]
     events: List[MoonEvent] = []
-    for phase in find_phase_events(window):
-        distance, radius_deg, _separation = _geometry(phase.et)
-        altitude = _altitude(phase.et, observer)
-        metrics = event_metrics(observer, phase.et)
-        size = f"视直径 {_diameter_text(radius_deg)}"
-        where = f"地心距 {distance:,.0f} km"
-        height = _altitude_text(altitude)
-        if phase.kind is PhaseKind.FULL_MOON:
-            detail = f"{size}　{where}　{height}"
-        elif phase.kind is PhaseKind.NEW_MOON:
-            detail = f"{where}　{height}（新月不可见，这一行是日期的锚）"
-        else:
-            detail = f"{size}　{where}　{height}"
-        events.append(MoonEvent(
-            kind=phase.kind.value, when_utc=phase.when_utc,
-            altitude_deg=altitude, detail=detail,
-            observable=altitude > 0.0, metrics=dict(metrics),
-        ))
-        if phase.kind is not PhaseKind.FULL_MOON:
-            continue
-        if distance <= SUPERMOON_KM:
-            events.append(MoonEvent(
-                kind="supermoon", when_utc=phase.when_utc, altitude_deg=altitude,
-                detail=f"{size}　{where}　{height}",
-                observable=altitude > 0.0, metrics=dict(metrics),
-            ))
-        if distance >= MICROMOON_KM:
-            events.append(MoonEvent(
-                kind="micromoon", when_utc=phase.when_utc, altitude_deg=altitude,
-                detail=f"{size}　{where}　{height}",
-                observable=altitude > 0.0, metrics=dict(metrics),
-            ))
-        eclipse = _greatest_eclipse(phase.et)
+    for phase in find_phase_events(window, kinds):
+        phase_kind = phase.kind.value
+        visible_kinds = [phase_kind] if phase_kind in wanted else []
+        if phase.kind is PhaseKind.FULL_MOON and {"supermoon", "micromoon"} & wanted:
+            distance, _, _ = _geometry(phase.et)
+            if distance <= SUPERMOON_KM and "supermoon" in wanted:
+                visible_kinds.append("supermoon")
+            if distance >= MICROMOON_KM and "micromoon" in wanted:
+                visible_kinds.append("micromoon")
+        if visible_kinds:
+            metrics = event_metrics(observer, phase.et)
+            altitude = metrics["altitude_deg"]
+            for kind in visible_kinds:
+                events.append(MoonEvent(
+                    kind=kind, when_utc=phase.when_utc, altitude_deg=altitude,
+                    detail="新月不可见" if kind == "new_moon" else "",
+                    observable=altitude > 0.0, metrics=dict(metrics),
+                ))
+        eclipse = (_greatest_eclipse(phase.et)
+                   if phase.kind is PhaseKind.FULL_MOON and "lunar_eclipse" in wanted
+                   else None)
         if eclipse is not None:
             kind_name, magnitude, when_utc = eclipse
             at = to_et(when_utc)
-            height = _altitude(at, observer)
+            metrics = event_metrics(observer, at)
+            height = metrics["altitude_deg"]
             events.append(MoonEvent(
                 kind="lunar_eclipse", when_utc=when_utc,
                 altitude_deg=height,
                 # The type is the event's name, not a suffix on the kind.
                 title=ECLIPSE_TITLES[kind_name],
-                detail=f"食分 {magnitude:.2f}　{_altitude_text(height)}",
+                detail=f"食分 {magnitude:.2f}",
                 observable=height > 0.0,
-                metrics=event_metrics(observer, at),
+                metrics=metrics,
             ))
     return events
 
@@ -1688,7 +1651,7 @@ def _extreme_phase_event(
         kind="lowest_moon" if lowest else "highest_moon",
         when_utc=to_utc(float(transit)),
         altitude_deg=height, title=title,
-        detail=f"{title}　中天高度 {height:.1f}°", observable=height > 0.0,
+        detail="", observable=height > 0.0,
         metrics=event_metrics(observer, float(transit)),
     )
 
@@ -1819,7 +1782,7 @@ def moon_events(
     phase_kinds = {"new_moon", "first_quarter", "full_moon", "last_quarter",
                    "supermoon", "micromoon", "lunar_eclipse"}
     if phase_kinds & wanted_set:
-        events.extend(_principal_phase_events(observer, window))
+        events.extend(_principal_phase_events(observer, window, wanted_set))
     if "highest_moon" in wanted_set:
         events.extend(_highest_moon_events(observer, window))
     if "lowest_moon" in wanted_set:

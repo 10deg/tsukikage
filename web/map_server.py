@@ -69,12 +69,16 @@ from moonlib.annotations import (  # noqa: E402
     feature_class,
 )
 from moonlib.features import load_nomenclature_meta, load_priority_features  # noqa: E402
+from moonlib.photoproject import (  # noqa: E402
+    project_points, sample_pixels as _sample_photo, validate_project as _validate_photo_project,
+)
 from moonlib.outlines import (  # noqa: E402
+    line_parts,
     outline_for,
     outlines_available,
 )
 
-MAP_VERSION = "1.2.0"
+MAP_VERSION = "1.3.0"
 MAP_STATIC = Path(__file__).resolve().parent / "map"
 TILE_PX = 256
 MIN_ZOOM = 0
@@ -108,6 +112,8 @@ TILE_CACHE = 384
 #: the small pyramid for detail that is not in it.
 DETAIL_ZOOM = 5
 DETAIL_CACHE = 8
+#: 32 float64 normals/colours tiles use at most 96 MiB.
+SURFACE_CACHE = 32
 #: The map's own "largest useful" catalogue density, by zoom.  Below this the
 #: payload is all labels and no picture; above it the page is a wall of text.
 _MIN_DIAMETER_BY_ZOOM = {
@@ -159,7 +165,7 @@ def _fold_search(text: Any) -> str:
 def _outline_payload(entry: Dict[str, Any]) -> Dict[str, Any]:
     """Reduce an outline catalogue entry to what the map needs to paint it.
 
-    Circles travel as a centre plus radius, linear features as a path, and
+    Circles travel as a centre plus radius, linear features as source paths, and
     area features (maria, lacus, ...) as the outer ring of their simplified
     polygon.  Everything else in the catalogue entry stays on the server.
     """
@@ -176,6 +182,9 @@ def _outline_payload(entry: Dict[str, Any]) -> Dict[str, Any]:
         payload["radius_deg"] = entry.get("radius_deg")
         payload["radius_deg_lon"] = entry.get("radius_deg_lon")
         return payload
+    paths = line_parts(entry)
+    if paths:
+        payload["paths"] = paths
     if kind in ("line", "centerline"):
         payload["path"] = entry.get("path") or []
         if entry.get("path_closed"):
@@ -244,7 +253,7 @@ def _tile_counts(zoom: int) -> Tuple[int, int]:
     return 2 ** (z + 1), 2 ** z
 
 
-def _lonlat_grid(zoom: int, x: int, y: int,
+def _lonlat_axes(zoom: int, x: int, y: int,
                  size: int = TILE_PX) -> Tuple[np.ndarray, np.ndarray]:
     cols, rows = _tile_counts(zoom)
     width = cols * TILE_PX
@@ -254,24 +263,12 @@ def _lonlat_grid(zoom: int, x: int, y: int,
     py = y * TILE_PX + (np.arange(int(size), dtype=np.float64) + 0.5) * step
     lon = -180.0 + px / width * 360.0
     lat = 90.0 - py / height * 180.0
-    return np.meshgrid(lon, lat)
+    return lon, lat
 
 
-def _sample_photo(pixels: np.ndarray, y0: np.ndarray, x0: np.ndarray,
-                  x1: np.ndarray, y1: np.ndarray,
-                  fx: np.ndarray, fy: np.ndarray) -> np.ndarray:
-    """Bilinear RGBA sample from a uint8 photo, returned as 0–1 floats.
-
-    The photo cache is kept as bytes rather than float64: a 20-megapixel
-    photograph is 80 MB of RGBA8 but 640 MB as float64, and the map usually has
-    several open.  The interpolation happens here, per requested pixel, not on
-    a full-frame copy.
-    """
-    top = (pixels[y0, x0].astype(np.float64) * (1.0 - fx)
-           + pixels[y0, x1].astype(np.float64) * fx)
-    bottom = (pixels[y1, x0].astype(np.float64) * (1.0 - fx)
-              + pixels[y1, x1].astype(np.float64) * fx)
-    return (top * (1.0 - fy) + bottom * fy) / 255.0
+def _lonlat_grid(zoom: int, x: int, y: int,
+                 size: int = TILE_PX) -> Tuple[np.ndarray, np.ndarray]:
+    return np.meshgrid(*_lonlat_axes(zoom, x, y, size))
 
 
 class _FallbackDem:
@@ -363,6 +360,8 @@ class LunarMapService:
         self._tiles: "OrderedDict[Tuple[Any, ...], bytes]" = OrderedDict()
         self._overlay_tiles: "OrderedDict[Tuple[Any, ...], bytes]" = OrderedDict()
         self._detail: "OrderedDict[Tuple[int, int, int], Any]" = OrderedDict()
+        self._surface_tiles: OrderedDict = OrderedDict()
+        self._terrain_generation = 0
         self._shadows: "OrderedDict[Tuple[Any, ...], Any]" = OrderedDict()
         self._photo_runtime: "OrderedDict[str, Any]" = OrderedDict()
         self._photo_tiles: "OrderedDict[Tuple[Any, ...], bytes]" = OrderedDict()
@@ -405,8 +404,11 @@ class LunarMapService:
             self._terrain_error = None
             self._detail_source = None
             self._detail_ready = False
+            self._terrain_generation += 1
             self._detail.clear()
+            self._surface_tiles.clear()
             self._tiles.clear()
+            self._overlay_tiles.clear()
             self._shadows.clear()
 
     def set_data_download(self, downloader) -> None:
@@ -602,43 +604,44 @@ class LunarMapService:
         buys a factor of two.  Nothing finer means ``None``: the tile keeps the
         pyramid instead of upsampling a coarser window.
         """
-        if self._detail_ready:
-            return self._detail_source
-        self._detail_ready = True
-        try:
-            sources = moonlib.terrain.discover_dem_sources()
-        except Exception:
-            sources = []
-        pyramid = self.terrain()
-        try:
-            pyramid_source = Path(
-                pyramid.sources.dem_path).expanduser().resolve()
-        except Exception:
-            pyramid_source = None
-        try:
-            base_km = float(pyramid.dem.km_per_pixel(0))
-        except Exception:
-            base_km = float("inf")
-        chosen = None
-        seen = set()
-        for path, km in sources:
+        with self._lock:
+            if self._detail_ready:
+                return self._detail_source
             try:
-                resolved = Path(path).expanduser().resolve()
-            except OSError:  # pragma: no cover - pathological path
-                resolved = Path(path)
-            if resolved in seen:
-                continue
-            seen.add(resolved)
-            if pyramid_source is not None and resolved == pyramid_source:
-                continue
-            # A raster at (or coarser than) the pyramid's own level 0 cannot
-            # add detail: the baked level already carries that scale.
-            if not (float(km) < base_km * 0.98):
-                continue
-            chosen = path
-            break
-        self._detail_source = chosen
-        return chosen
+                sources = moonlib.terrain.discover_dem_sources()
+            except Exception:
+                sources = []
+            pyramid = self.terrain()
+            try:
+                pyramid_source = Path(
+                    pyramid.sources.dem_path).expanduser().resolve()
+            except Exception:
+                pyramid_source = None
+            try:
+                base_km = float(pyramid.dem.km_per_pixel(0))
+            except Exception:
+                base_km = float("inf")
+            chosen = None
+            seen = set()
+            for path, km in sources:
+                try:
+                    resolved = Path(path).expanduser().resolve()
+                except OSError:  # pragma: no cover - pathological path
+                    resolved = Path(path)
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                if pyramid_source is not None and resolved == pyramid_source:
+                    continue
+                # A raster at (or coarser than) the pyramid's own level 0 cannot
+                # add detail: the baked level already carries that scale.
+                if not (float(km) < base_km * 0.98):
+                    continue
+                chosen = path
+                break
+            self._detail_source = chosen
+            self._detail_ready = True
+            return chosen
 
     def _tile_terrain(self, zoom: int, x: int, y: int):
         """Terrain for one tile: the baked pyramid, or a high-res window."""
@@ -646,6 +649,7 @@ class LunarMapService:
             return self.terrain()
         key = (int(zoom), int(x), int(y))
         with self._lock:
+            generation = self._terrain_generation
             cached = self._detail.get(key)
             if cached is not None:
                 self._detail.move_to_end(key)
@@ -653,7 +657,7 @@ class LunarMapService:
         source = self._detail_source_path()
         if source is None:
             return self.terrain()
-        lon, lat = _lonlat_grid(zoom, x, y)
+        lon, lat = _lonlat_axes(zoom, x, y)
         cols, rows = _tile_counts(zoom)
         d_lon = 360.0 / (cols * TILE_PX)
         d_lat = 180.0 / (rows * TILE_PX)
@@ -665,10 +669,10 @@ class LunarMapService:
         margin_lat = 20.0 * d_lat
         try:
             terrain = moonlib.terrain.open_region_box(
-                float(np.min(lon)) - margin_lon,
-                float(np.max(lon)) + margin_lon,
-                float(np.min(lat)) - margin_lat,
-                float(np.max(lat)) + margin_lat,
+                float(lon[0]) - margin_lon,
+                float(lon[-1]) + margin_lon,
+                float(lat[-1]) - margin_lat,
+                float(lat[0]) + margin_lat,
                 source=source,
                 terrain=self.terrain(),
             )
@@ -677,10 +681,11 @@ class LunarMapService:
             # down; the baked pyramid still gives a picture.
             terrain = self.terrain()
         with self._lock:
-            self._detail[key] = terrain
-            self._detail.move_to_end(key)
-            while len(self._detail) > DETAIL_CACHE:
-                self._detail.popitem(last=False)
+            if self._terrain_generation == generation:
+                self._detail[key] = terrain
+                self._detail.move_to_end(key)
+                while len(self._detail) > DETAIL_CACHE:
+                    self._detail.popitem(last=False)
         return terrain
 
     @staticmethod
@@ -1194,9 +1199,11 @@ class LunarMapService:
         if light is None:
             return None
         key = (zoom, x, y, round(float(light[0]), 4), round(float(light[1]), 4))
-        if key in self._shadows:
-            self._shadows.move_to_end(key)
-            return self._shadows[key]
+        with self._lock:
+            generation = self._terrain_generation
+            if key in self._shadows:
+                self._shadows.move_to_end(key)
+                return self._shadows[key]
         if terrain is None:
             terrain = self._tile_terrain(zoom, x, y)
         east, north, up = self._mean_light_vectors(zoom, x, y, light)
@@ -1206,10 +1213,12 @@ class LunarMapService:
             mask = self._cast_shadow_mask(
                 zoom, x, y, light, east / norm, north / norm, up / norm, terrain,
             )
-        self._shadows[key] = mask
-        self._shadows.move_to_end(key)
-        while len(self._shadows) > 64:
-            self._shadows.popitem(last=False)
+        with self._lock:
+            if self._terrain_generation == generation:
+                self._shadows[key] = mask
+                self._shadows.move_to_end(key)
+                while len(self._shadows) > 64:
+                    self._shadows.popitem(last=False)
         return mask
 
     @staticmethod
@@ -1297,7 +1306,7 @@ class LunarMapService:
         lon = np.linspace(-180.0, 180.0, 361)
         lat = np.linspace(-90.0, 90.0, 181)
         glon, glat = np.meshgrid(lon, lat)
-        projected = self._photo_projection(project, glon, glat, np.zeros_like(glat))
+        projected = project_points(project, glon, glat, np.zeros_like(glat))
         if projected is None:
             return None
         _px, _py, valid, _w, _h = projected
@@ -1336,7 +1345,7 @@ class LunarMapService:
                 catalogue = self.features()
                 lons = np.array([float(row["lon"]) for row in catalogue])
                 lats = np.array([float(row["lat"]) for row in catalogue])
-                projected = self._photo_projection(
+                projected = project_points(
                     project, lons, lats, np.zeros_like(lats))
                 visible = projected[2] if projected is not None else np.zeros(
                     lats.shape, dtype=bool)
@@ -1446,63 +1455,6 @@ class LunarMapService:
         self._photo_tiles.clear()
         return _photo_summary(directory) or {}
 
-    def _photo_projection(self, project: Dict[str, Any], lon: np.ndarray,
-                          lat: np.ndarray, height_km: np.ndarray):
-        """Vectorised MoonLabeler moon->photo mapping for an equirect grid."""
-        geometry = project.get("geometry") or {}
-        matrix = project.get("matrix") or [[1, 0, 0], [0, 1, 0]]
-        try:
-            observer = [float(part) for part in geometry["observer"]]
-            right = [float(part) for part in geometry["right"]]
-            north = [float(part) for part in geometry["north"]]
-            distance = float(geometry["distance_km"])
-            (a, b, tx), (c, d, ty) = (
-                [float(part) for part in row] for row in matrix)
-        except (KeyError, TypeError, ValueError):
-            return None
-        lon_r = np.radians(lon)
-        lat_r = np.radians(lat)
-        surface = project.get("projection_surface")
-        if surface is None:
-            refinement = (project.get("automatic_recognition") or {}).get(
-                "refinement") or {}
-            surface = "terrain" if refinement.get("relief_aware") is True else "sphere"
-        radius = 1.0 + (height_km / 1737.4 if surface == "terrain" else 0.0)
-        vx = radius * np.cos(lat_r) * np.cos(lon_r)
-        vy = radius * np.cos(lat_r) * np.sin(lon_r)
-        vz = radius * np.sin(lat_r)
-        q = 1737.4 / distance
-        depth = vx * observer[0] + vy * observer[1] + vz * observer[2]
-        valid = depth > q * (vx * vx + vy * vy + vz * vz)
-        denom = 1.0 - q * depth
-        valid &= denom > 1e-9
-        safe = np.where(valid, denom, 1.0)
-        u = (vx * right[0] + vy * right[1] + vz * right[2]) / safe
-        w = -(vx * north[0] + vy * north[1] + vz * north[2]) / safe
-        px = a * u + b * w + tx
-        py = c * u + d * w + ty
-        lens = (project.get("automatic_recognition") or {}).get("lens_distortion")
-        if lens:
-            try:
-                center_x = float(lens["center"][0])
-                center_y = float(lens["center"][1])
-                scale = float(lens["scale"])
-                k = float(lens.get("k", 0.0))
-                dx = (px - center_x) / scale
-                dy = (py - center_y) / scale
-                factor = k * (dx * dx + dy * dy) * scale
-                px = px + factor * dx
-                py = py + factor * dy
-            except (KeyError, TypeError, ValueError):
-                return None
-        size = project.get("image_size")
-        try:
-            image_w, image_h = int(size[0]), int(size[1])
-        except (TypeError, ValueError, IndexError):
-            return None
-        valid &= (px >= 0) & (px < image_w) & (py >= 0) & (py < image_h)
-        return px, py, valid, image_w, image_h
-
     def photo_overlay(self, photo_id: str) -> Optional[Dict[str, Any]]:
         """The projection-warped equirectangular cache for one photo."""
         runtime = self._photo_runtime_for(photo_id)
@@ -1542,7 +1494,7 @@ class LunarMapService:
                     terrain.dem.sample(slon, slat, level), dtype=np.float64))
             except Exception:
                 sheight = np.zeros_like(slat)
-        projected = self._photo_projection(project, slon, slat, sheight)
+        projected = project_points(project, slon, slat, sheight)
         if projected is None:
             return None
         _px, _py, valid, _w, _h = projected
@@ -1578,7 +1530,7 @@ class LunarMapService:
                     terrain.dem.sample(glon, glat, level), dtype=np.float64))
             except Exception:
                 gheight = np.zeros_like(glat)
-        projected = self._photo_projection(project, glon, glat, gheight)
+        projected = project_points(project, glon, glat, gheight)
         if projected is None:
             return None
         px, py, valid, image_w, image_h = projected
@@ -1866,62 +1818,58 @@ class LunarMapService:
         heights = np.asarray(terrain.dem.sample(lon, lat, level), dtype=np.float64)
         if heights.shape != lon.shape:
             heights = np.broadcast_to(heights, lon.shape).astype(np.float64)
-        # Altas-style relief inside the colour layer: a flat elevation tint
-        # hides every small crater, even though the contour lines have it.
-        # A fixed north-west light (315°, 45°) makes the same DEM structure
-        # visible without coupling the overlay to the page's current Sun.
-        try:
+        rgba = np.zeros((*heights.shape, 4), dtype=np.uint8)
+        if alpha:
+            # Atlas-style relief inside the colour layer: a flat elevation tint
+            # hides every small crater, even though the contour lines have it.
+            # A fixed north-west light (315°, 45°) makes the same DEM structure
+            # visible without coupling the overlay to the page's current Sun.
             dlon = math.radians(360.0 / (cols * size))
             dlat = math.radians(180.0 / (rows * size))
             coslat = np.maximum(np.cos(np.radians(lat)), 0.02)
-            dx = dlon * terrain.reference_radius_km * coslat
             dy = dlat * terrain.reference_radius_km
-            gy, gx = np.gradient(heights, dy, dx)
+            dx = dlon * terrain.reference_radius_km * coslat
+            south, east = np.gradient(heights)
+            gx, gy = east / dx, south / dy
             norm = np.sqrt(gx * gx + gy * gy + 1.0)
-            # light from north-west, 45° above the local horizon
-            lx = -math.sqrt(0.5)
-            ly = -math.sqrt(0.5)
-            lz = math.sqrt(0.5)
-            hill = np.clip((-gx * lx - gy * ly + lz) / norm, 0.0, 1.0)
+            hill = np.clip((0.5 * gx + 0.5 * gy + math.sqrt(0.5)) / norm, 0.0, 1.0)
             shade = 0.35 + 0.65 * hill
-        except Exception:
-            shade = np.ones_like(heights)
-        t = np.clip((heights - minimum) / max(maximum - minimum, 1e-9), 0.0, 1.0)
-        if scale == "log":
-            # A display-space log stretch.  Elevations can be negative, so use
-            # log1p on the normalised fraction rather than log(height).
-            t = np.log1p(t * 99.0) / math.log(100.0)
-        if reverse:
-            t = 1.0 - t
-        t = np.clip(t + offset, 0.0, 1.0)
-        rgb = _colormap_rgb(palette, t) * shade[..., None]
-        rgba = np.zeros((*heights.shape, 4), dtype=np.uint8)
-        rgba[..., :3] = np.clip(rgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
-        rgba[..., 3] = alpha
-        # Contours use a fixed *local* elevation interval (default 100 m), not
-        # a count spread over the whole DEM range: that is what keeps small
-        # craters visible at atlas-like scales.  Major contours every five
-        # intervals are darker.
-        band = np.floor((heights - minimum) / interval_km).astype(np.int64)
-        edge = np.zeros_like(band, dtype=bool)
-        edge[:, 1:] |= band[:, 1:] != band[:, :-1]
-        edge[1:, :] |= band[1:, :] != band[:-1, :]
-        if line_style != "solid":
-            yy, xx = np.indices(edge.shape)
-            if line_style == "dash":
-                edge &= ((xx + yy) // 4) % 2 == 1
-            else:
-                edge &= (xx % 4 == 0) & (yy % 4 == 0)
-        for _ in range(max(1, int(round(line_width * detail))) - 1):
-            edge = (edge | np.roll(edge, 1, axis=0)
-                    | np.roll(edge, -1, axis=0)
-                    | np.roll(edge, 1, axis=1)
-                    | np.roll(edge, -1, axis=1))
-        major = edge & ((band % 5) == 0)
-        rgba[edge, 3] = line_alpha
-        rgba[edge, :3] = line_rgb
-        rgba[major, 3] = min(255, line_alpha + 20)
-        rgba[major, :3] = tuple(max(0, channel - 14) for channel in line_rgb)
+            t = np.clip((heights - minimum) / max(maximum - minimum, 1e-9), 0.0, 1.0)
+            if scale == "log":
+                # A display-space log stretch.  Elevations can be negative, so use
+                # log1p on the normalised fraction rather than log(height).
+                t = np.log1p(t * 99.0) / math.log(100.0)
+            if reverse:
+                t = 1.0 - t
+            t = np.clip(t + offset, 0.0, 1.0)
+            rgb = _colormap_rgb(palette, t) * shade[..., None]
+            rgba[..., :3] = np.clip(rgb * 255.0 + 0.5, 0, 255).astype(np.uint8)
+            rgba[..., 3] = alpha
+        if line_alpha:
+            # Contours use a fixed *local* elevation interval (default 100 m), not
+            # a count spread over the whole DEM range: that is what keeps small
+            # craters visible at atlas-like scales.  Major contours every five
+            # intervals are darker.
+            band = np.floor((heights - minimum) / interval_km).astype(np.int64)
+            edge = np.zeros_like(band, dtype=bool)
+            edge[:, 1:] |= band[:, 1:] != band[:, :-1]
+            edge[1:, :] |= band[1:, :] != band[:-1, :]
+            if line_style != "solid":
+                yy, xx = np.indices(edge.shape)
+                if line_style == "dash":
+                    edge &= ((xx + yy) // 4) % 2 == 1
+                else:
+                    edge &= (xx % 4 == 0) & (yy % 4 == 0)
+            for _ in range(max(1, int(round(line_width * detail))) - 1):
+                edge = (edge | np.roll(edge, 1, axis=0)
+                        | np.roll(edge, -1, axis=0)
+                        | np.roll(edge, 1, axis=1)
+                        | np.roll(edge, -1, axis=1))
+            major = edge & ((band % 5) == 0)
+            rgba[edge, 3] = line_alpha
+            rgba[edge, :3] = line_rgb
+            rgba[major, 3] = min(255, line_alpha + 20)
+            rgba[major, :3] = tuple(max(0, channel - 14) for channel in line_rgb)
         image = Image.fromarray(rgba)
         buffer = io.BytesIO()
         image.save(buffer, format="PNG", compress_level=3)
@@ -1951,6 +1899,7 @@ class LunarMapService:
                round(bias, 3), bool(surface_texture), round(float(contrast), 3),
                bool(low_sun), str(relief_direction).upper()[:1])
         with self._lock:
+            generation = self._terrain_generation
             cached = self._tiles.get(key)
             if cached is not None:
                 self._tiles.move_to_end(key)
@@ -1962,10 +1911,11 @@ class LunarMapService:
                                 low_sun=bool(low_sun),
                                 relief_direction=relief_direction)
         with self._lock:
-            self._tiles[key] = png
-            self._tiles.move_to_end(key)
-            while len(self._tiles) > TILE_CACHE:
-                self._tiles.popitem(last=False)
+            if self._terrain_generation == generation:
+                self._tiles[key] = png
+                self._tiles.move_to_end(key)
+                while len(self._tiles) > TILE_CACHE:
+                    self._tiles.popitem(last=False)
         return png
 
     def _cast_shadow_mask(
@@ -2105,28 +2055,25 @@ class LunarMapService:
         image = image.filter(ImageFilter.GaussianBlur(2.0))
         return np.asarray(image, dtype=np.float64) / 255.0
 
-    def _render_tile(self, zoom: int, x: int, y: int,
-                     light: Optional[Tuple[float, float]] = None,
-                     earthshine: bool = True,
-                     shadow_bias: float = 0.0,
-                     surface_texture: bool = True,
-                     contrast: float = 1.0,
-                     low_sun: bool = False,
-                     relief_direction: str = "W") -> bytes:
-        from PIL import Image
-
+    def _tile_surface(self, zoom: int, x: int, y: int, lon: np.ndarray,
+                      lat: np.ndarray, low_sun: bool, surface_texture: bool):
+        """Normals and raw colours are independent of light and tone settings."""
+        key = (zoom, x, y, low_sun, surface_texture)
+        with self._lock:
+            generation = self._terrain_generation
+            cached = self._surface_tiles.get(key)
+            if cached is not None:
+                self._surface_tiles.move_to_end(key)
+                return cached
         terrain = self._tile_terrain(zoom, x, y)
-        lon, lat = _lonlat_grid(zoom, x, y)
         cols, rows = _tile_counts(zoom)
-        total_w = cols * TILE_PX
-        total_h = rows * TILE_PX
-        d_lon = 360.0 / total_w
-        d_lat = 180.0 / total_h
-        center_lat = float(np.mean(lat))
-        km_per_px = (
-            math.radians(360.0 / total_w) * terrain.reference_radius_km
-            * max(math.cos(math.radians(center_lat)), 0.08)
-        )
+        d_lon = 360.0 / (cols * TILE_PX)
+        d_lat = 180.0 / (rows * TILE_PX)
+        # A static relief mosaic uses one DEM scale across each zoom level.
+        # The meridional sample spacing is identical on both sides of any tile.
+        km_per_px = math.radians(d_lat) * terrain.reference_radius_km
+        if not low_sun:
+            km_per_px *= max(math.cos(math.radians(float(np.mean(lat)))), 0.08)
         try:
             level = int(terrain.dem.level_for_ground_scale(km_per_px))
         except Exception:
@@ -2139,27 +2086,66 @@ class LunarMapService:
             except Exception:
                 albedo_level = level
 
-        heights = np.asarray(terrain.dem.sample(lon, lat, level), dtype=np.float64)
-        if heights.shape != lon.shape:  # pragma: no cover - defensive
-            heights = np.broadcast_to(heights, lon.shape).astype(np.float64)
-        # One-pixel central differences, in kilometres of ground.  Near the pole
-        # a longitude step covers almost no ground, so the cosine is floored:
-        # without the floor the hillshade there becomes pure noise.
-        cos_lat = np.maximum(np.cos(np.radians(lat)), 0.02)
+        halo_lon = np.concatenate(([lon[0] - d_lon], lon, [lon[-1] + d_lon]))
+        halo_lat = np.concatenate(([min(lat[0] + d_lat, 90.0)], lat,
+                                   [max(lat[-1] - d_lat, -90.0)]))
+        padded = terrain.dem.sample(halo_lon[None, :], halo_lat[:, None], level)
+        padded = np.broadcast_to(padded, (TILE_PX + 2, TILE_PX + 2)).astype(np.float64)
+        heights = padded[1:-1, 1:-1]
+        # Cap the cosine near the poles as in the original slope stencil.
+        cos_lat = np.maximum(np.cos(np.radians(lat[:, None])), 0.02)
         dx_km = math.radians(d_lon) * terrain.reference_radius_km * cos_lat
         dy_km = math.radians(d_lat) * terrain.reference_radius_km
-        east = np.asarray(terrain.dem.sample(lon + d_lon, lat, level), dtype=np.float64)
-        west = np.asarray(terrain.dem.sample(lon - d_lon, lat, level), dtype=np.float64)
-        north = np.asarray(terrain.dem.sample(lon, np.minimum(lat + d_lat, 90.0), level),
-                           dtype=np.float64)
-        south = np.asarray(terrain.dem.sample(lon, np.maximum(lat - d_lat, -90.0), level),
-                           dtype=np.float64)
-        slope_east = (east - west) / (2.0 * dx_km)
-        slope_north = (north - south) / (2.0 * dy_km)
+        slope_east = (padded[1:-1, 2:] - padded[1:-1, :-2]) / (2.0 * dx_km)
+        slope_north = (padded[:-2, 1:-1] - padded[2:, 1:-1]) / (2.0 * dy_km)
         norm = np.sqrt(slope_east * slope_east + slope_north * slope_north + 1.0)
-        normal_east = -slope_east / norm
-        normal_north = -slope_north / norm
-        normal_up = 1.0 / norm
+        normals = (-slope_east / norm, -slope_north / norm, 1.0 / norm)
+
+        colors = None
+        if surface_texture and terrain.albedo is not None:
+            try:
+                colors = np.asarray(
+                    terrain.albedo_rgb(lon[None, :], lat[:, None], albedo_level), dtype=np.float64
+                )
+            except Exception:
+                colors = None
+        if colors is not None and colors.shape[-1] >= 3:
+            # Do not pre-clip the albedo lift: raising every bright highland to
+            # 1.0 before the light is applied was what made 月面光照 read as a
+            # flat white field.  The 0.5 gamma keeps the midtones open and the
+            # 0.95 ceiling leaves the highlight shoulder somewhere to work.
+            base = np.clip(colors[..., :3], 0.0, 1.0) ** 0.5
+            base = np.clip(base * 0.95, 0.0, 1.0)
+        else:
+            # The static mosaic uses the lunar elevation datum everywhere.
+            # Subtracting a separate mean on each tile imprints its rectangle.
+            datum = 0.0 if low_sun else float(np.mean(heights))
+            grey = np.clip(0.55 + 0.55 * (heights - datum) / 8.0,
+                           0.15, 1.0)
+            base = np.repeat(grey[..., None], 3, axis=-1)
+        surface = (*normals, base)
+        if zoom >= DETAIL_ZOOM:
+            with self._lock:
+                if self._terrain_generation == generation:
+                    self._surface_tiles[key] = surface
+                    self._surface_tiles.move_to_end(key)
+                    while len(self._surface_tiles) > SURFACE_CACHE:
+                        self._surface_tiles.popitem(last=False)
+        return surface
+
+    def _render_tile(self, zoom: int, x: int, y: int,
+                     light: Optional[Tuple[float, float]] = None,
+                     earthshine: bool = True,
+                     shadow_bias: float = 0.0,
+                     surface_texture: bool = True,
+                     contrast: float = 1.0,
+                     low_sun: bool = False,
+                     relief_direction: str = "W") -> bytes:
+        from PIL import Image
+
+        lon, lat = _lonlat_axes(zoom, x, y)
+        normal_east, normal_north, normal_up, base = self._tile_surface(
+            zoom, x, y, lon, lat, low_sun, surface_texture)
         if light is None:
             azimuth = math.radians(315.0)
             altitude = math.radians(45.0)
@@ -2172,8 +2158,8 @@ class LunarMapService:
             sx = math.cos(sun_lat) * math.cos(sun_lon)
             sy = math.cos(sun_lat) * math.sin(sun_lon)
             sz = math.sin(sun_lat)
-            lon_r = np.radians(lon)
-            lat_r = np.radians(lat)
+            lon_r = np.radians(lon[None, :])
+            lat_r = np.radians(lat[:, None])
             light_east = -np.sin(lon_r) * sx + np.cos(lon_r) * sy
             light_north = (
                 -np.sin(lat_r) * np.cos(lon_r) * sx
@@ -2231,7 +2217,7 @@ class LunarMapService:
                     parent, x - parent_x * factor, y - parent_y * factor, factor,
                 )
             else:
-                shadow = self._shadow_mask_for(zoom, x, y, light, terrain)
+                shadow = self._shadow_mask_for(zoom, x, y, light)
         shade = ambient + gain * np.maximum(direct, 0.0)
         if shadow is not None:
             # The shadow core sits at the same ambient floor as the night side:
@@ -2251,25 +2237,6 @@ class LunarMapService:
             shade = shade + float(shadow_bias)
         shade = np.clip(shade, 0.0, 1.05)
 
-        colors = None
-        if surface_texture and terrain.albedo is not None:
-            try:
-                colors = np.asarray(
-                    terrain.albedo_rgb(lon, lat, albedo_level), dtype=np.float64
-                )
-            except Exception:
-                colors = None
-        if colors is not None and colors.shape[-1] >= 3:
-            # Do not pre-clip the albedo lift: raising every bright highland to
-            # 1.0 before the light is applied was what made 月面光照 read as a
-            # flat white field.  The 0.5 gamma keeps the midtones open and the
-            # 0.95 ceiling leaves the highlight shoulder somewhere to work.
-            base = np.clip(colors[..., :3], 0.0, 1.0) ** 0.5
-            base = np.clip(base * 0.95, 0.0, 1.0)
-        else:
-            grey = np.clip(0.55 + 0.55 * (heights - float(np.mean(heights))) / 8.0,
-                           0.15, 1.0)
-            base = np.repeat(grey[..., None], 3, axis=-1)
         rgb = np.clip(base * shade[..., None], 0.0, 1.0)
         factor = max(0.1, min(10.0, float(contrast)))
         if abs(factor - 1.0) > 1e-6:
@@ -2287,98 +2254,6 @@ class LunarMapService:
 
 
 # -- personal photo library ------------------------------------------------
-
-_MOON_COORDINATE_SYSTEM = {
-    "body": "Moon",
-    "frame": "MOON_ME",
-    "latitude_type": "planetocentric",
-    "longitude_direction": "east",
-    "angle_unit": "degree",
-    "reference_radius_km": 1737.4,
-    "projection": "finite_distance_perspective",
-    "pixel_origin": "top_left",
-    "pixel_axes": ["right", "down"],
-    "pixel_center_offset": [0.5, 0.5],
-}
-
-
-def _valid_vector(value: Any) -> bool:
-    if not isinstance(value, (list, tuple)) or len(value) != 3:
-        return False
-    try:
-        numbers = [float(part) for part in value]
-    except (TypeError, ValueError):
-        return False
-    return all(math.isfinite(part) for part in numbers)
-
-
-def _validate_photo_project(project: Any) -> Dict[str, Any]:
-    """Check the subset of a MoonLabeler v2 project a map overlay needs."""
-    if not isinstance(project, dict):
-        raise moonlib.MoonlibError("工程文件不是 JSON 对象")
-    if project.get("format") != "MoonLabeler":
-        raise moonlib.MoonlibError("不是 MoonLabeler 工程")
-    if type(project.get("version")) is not int or project["version"] != 2:
-        raise moonlib.MoonlibError("只支持 MoonLabeler 工程版本 2")
-    coordinate = project.get("coordinate_system")
-    if coordinate is not None:
-        if not isinstance(coordinate, dict):
-            raise moonlib.MoonlibError("coordinate_system 无效")
-        for key, expected in _MOON_COORDINATE_SYSTEM.items():
-            if coordinate.get(key) != expected:
-                raise moonlib.MoonlibError(f"不支持的坐标约定：{key}")
-    geometry = project.get("geometry")
-    if not isinstance(geometry, dict):
-        raise moonlib.MoonlibError("照片尚未配准：geometry 为空")
-    for key in ("observer", "right", "north", "sun"):
-        if not _valid_vector(geometry.get(key)):
-            raise moonlib.MoonlibError(f"geometry.{key} 必须是三维单位向量")
-    try:
-        distance = float(geometry.get("distance_km"))
-    except (TypeError, ValueError):
-        raise moonlib.MoonlibError("geometry.distance_km 无效")
-    if not math.isfinite(distance) or distance <= 1737.4:
-        raise moonlib.MoonlibError("geometry.distance_km 必须大于月球半径")
-    matrix = project.get("matrix")
-    if not isinstance(matrix, list) or len(matrix) != 2:
-        raise moonlib.MoonlibError("matrix 必须是 2×3 矩阵")
-    try:
-        (a, b, tx), (c, d, ty) = ([float(part) for part in row] for row in matrix)
-    except (TypeError, ValueError):
-        raise moonlib.MoonlibError("matrix 含非数值")
-    if not all(math.isfinite(part) for part in (a, b, tx, c, d, ty)):
-        raise moonlib.MoonlibError("matrix 含非有限数值")
-    if abs(a * d - b * c) < 1e-12:
-        raise moonlib.MoonlibError("matrix 不可逆")
-    surface = project.get("projection_surface")
-    if surface is None:
-        refinement = (project.get("automatic_recognition") or {}).get("refinement") or {}
-        surface = "terrain" if refinement.get("relief_aware") is True else "sphere"
-    if surface not in ("sphere", "terrain"):
-        raise moonlib.MoonlibError("projection_surface 必须是 sphere 或 terrain")
-    size = project.get("image_size")
-    if size is not None:
-        if (not isinstance(size, (list, tuple)) or len(size) != 2
-                or not all(isinstance(part, int) and part > 0 for part in size)):
-            raise moonlib.MoonlibError("image_size 必须是两个正整数")
-    lens = (project.get("automatic_recognition") or {}).get("lens_distortion")
-    if lens is not None:
-        if not isinstance(lens, dict):
-            raise moonlib.MoonlibError("lens_distortion 无效")
-        center = lens.get("center")
-        try:
-            center_values = [float(part) for part in center] if isinstance(
-                center, (list, tuple)) and len(center) == 2 else None
-            scale = float(lens.get("scale"))
-            k = float(lens.get("k", 0.0))
-        except (TypeError, ValueError):
-            raise moonlib.MoonlibError("lens_distortion 参数无效")
-        if center_values is None or not all(math.isfinite(part) for part in center_values):
-            raise moonlib.MoonlibError("lens_distortion.center 无效")
-        if not (math.isfinite(scale) and scale > 0 and math.isfinite(k) and 0 <= k <= 0.6):
-            raise moonlib.MoonlibError("lens_distortion 参数超出范围")
-    return project
-
 
 def _photo_directory(photo_id: str) -> Path:
     if not re.fullmatch(r"[0-9a-f]{16}", photo_id):
@@ -2591,7 +2466,7 @@ def _delete_photo(photo_id: str) -> bool:
 class Handler(BaseHTTPRequestHandler):
     service: LunarMapService
 
-    server_version = "TsukikageMap/1.2.0"
+    server_version = f"TsukikageMap/{MAP_VERSION}"
 
     # -- plumbing --------------------------------------------------------
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A003

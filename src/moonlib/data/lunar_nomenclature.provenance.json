@@ -41,7 +41,7 @@
       "out/named_cn.xlsx",
       "out/lunar_chinese_names.json"
     ],
-    "catalogue_note": "Virtual Moon Atlas (https://www.ap-i.net/avl/en/start) tables, the project's own named_cn.xlsx compilation, and Chinese names from LPND 月球与行星地名库 (NADC)."
+    "catalogue_note": "Virtual Moon Atlas (https://www.ap-i.net/avl/en/start) tables, the project's own named_cn.xlsx compilation, and Chinese names from LPND 月球与行星地名库 (NADC). The Lunar pits category (Type: Pit) is displayed in Chinese as 坑洞."
   },
   "dropped": [
     "Mons Agnes (no diameter)",

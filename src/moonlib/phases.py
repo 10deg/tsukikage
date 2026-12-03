@@ -138,6 +138,26 @@ def _phase_root_function(target_deg: float):
     return func
 
 
+def _phase_crossings(grid: np.ndarray, difference: np.ndarray,
+                     angle_deg: float) -> List[float]:
+    shifted = difference - math.radians(angle_deg)
+    residual = np.arctan2(np.sin(shifted), np.cos(shifted))
+    indices = np.flatnonzero((residual[:-1] <= 0.0) & (residual[1:] > 0.0))
+    func = _phase_root_function(angle_deg)
+    roots = [float(grid[i]) if residual[i] == 0.0 else
+             bisect_root(func, float(grid[i]), float(grid[i + 1]), tol=1e-3)
+             for i in indices]
+    if abs(float(residual[-1])) < 1e-12:
+        roots.append(float(grid[-1]))
+    return roots
+
+
+def phase_crossings(time_range, angle_deg: float) -> List[float]:
+    """ETs where the geocentric waxing/waning phase reaches *angle_deg*."""
+    grid = as_time_range(time_range).grid(43200.0)
+    return _phase_crossings(grid, _longitude_difference_array(grid), angle_deg)
+
+
 # ---------------------------------------------------------------------------
 # event search
 # ---------------------------------------------------------------------------
@@ -174,15 +194,7 @@ def find_phase_events(
     events: List[PhaseEvent] = []
 
     for kind in requested:
-        target_rad = math.radians(PHASE_TARGET_DEG[kind])
-        residual = np.arctan2(
-            np.sin(difference - target_rad), np.cos(difference - target_rad)
-        )
-        func = _phase_root_function(PHASE_TARGET_DEG[kind])
-        for index in np.nonzero((residual[:-1] < 0.0) & (residual[1:] >= 0.0))[0]:
-            low = float(grid[index])
-            high = float(grid[index + 1])
-            et = bisect_root(func, low, high, tol=1e-3)
+        for et in _phase_crossings(grid, difference, PHASE_TARGET_DEG[kind]):
             events.append(PhaseEvent(kind=kind, et=et, when_utc=to_utc(et)))
 
     events.sort(key=lambda event: event.et)

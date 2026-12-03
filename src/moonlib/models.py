@@ -304,7 +304,9 @@ class Libration:
     Earth is at the zenith.  They are the observable result of optical *and*
     physical libration, and are the quantities an observer uses to decide which
     limb is tipped into view.  The legacy key names ``libration_lon_deg`` /
-    ``libration_lat_deg`` are kept as properties.
+    ``libration_lat_deg`` are kept as properties. The default calculation uses
+    ``MOON_ME`` within the DE440 lunar orientation coverage and ``IAU_MOON``
+    for epochs outside it.
     """
 
     sub_earth_lat_deg: float
@@ -1135,11 +1137,7 @@ class MoonView:
     """Illumination geometry of the Moon for one observer at one instant.
 
     Every direction is a unit vector in the ``MOON_ME`` selenographic frame,
-    which is the frame the global LOLA/LROC rasters are gridded in.  This is
-    deliberately *not* the ``IAU_MOON`` frame used by
-    :class:`Libration`: the two differ by the physical-libration offset of the
-    principal axes, and mixing them would misregister the terrain by up to a
-    few hundredths of a degree.
+    which is the frame the global LOLA/LROC rasters are gridded in.
     """
 
     when_utc: datetime
@@ -1204,6 +1202,8 @@ class MoonView:
     """Geometric elevation of the Moon above the observer's horizon."""
     viewpoint: Viewpoint = Viewpoint.EARTH
     """Which side the camera looks at; see :class:`Viewpoint`."""
+    artificial_light: bool = False
+    """Use the supplied solar direction without the astronomical eclipse shadow."""
 
     @property
     def libration_lon_deg(self) -> float:
@@ -1476,14 +1476,15 @@ class MoonRenderSettings:
     topography contributes from what the colour product contributes.
     """
     terrain_denoise: int = 0
-    """Median smoothing of the DEM level used for shading: 0 off, 1 light, 2 strong.
+    """Terrain smoothing: 0 off, 1 light, 2 strong, 3 for solar shading normals.
 
     The LOLA products carry orbit-track and gap-interpolation structure that
     survives a change of DEM and cannot be removed by texture filtering.  A
     small 3x3 median (light) or two passes (strong) suppresses that
     pixel-scale structure while leaving the larger relief alone; it is a
     deliberate, optional trade because it also softens craters only a few
-    pixels across.
+    pixels across. Mode 3 retains the raw terrain and visibility and bounds
+    the influence of the median when estimating normals for direct sunlight.
     """
     ray_steps: int = 16
     """Floor for the number of shell-marching steps of a primary ray.
@@ -1506,10 +1507,9 @@ class MoonRenderSettings:
     band_workers: int = 0
     """How many horizontal bands may be traced at once.
 
-    ``0`` keeps the historical behaviour: one worker per CPU (capped by the
-    number of bands), or whatever ``MOONLIB_BAND_WORKERS`` says.  A positive
-    value is a hard ceiling from the caller, which is how the page's 并行数
-    control keeps a render from taking the whole machine.
+    ``0`` uses up to six workers, bounded by the available CPUs and bands,
+    or the ``MOONLIB_BAND_WORKERS`` override. A positive value supplies a
+    per-render ceiling, as used by the page's 并行数 control.
     """
     samples_per_pixel: int = 2
     """Sub-pixel samples per axis, so 4 rays per pixel at the default.
@@ -1620,6 +1620,10 @@ class MoonRenderSettings:
     asinh_softening: float = 1.0e-3
     keep_components: bool = True
     """Also return the sunlit and earthshine radiance separately."""
+    eclipse_photo_hdr: bool = False
+    """Use a photographic exposure curve during the umbral phase of an eclipse."""
+    eclipse_photo_strength: float = 1.0
+    """Strength of the photographic exposure curve, from 0 to 1."""
 
     def __post_init__(self) -> None:
         # Accept the string spellings so callers coming from JSON do not have
@@ -1628,6 +1632,13 @@ class MoonRenderSettings:
             self, "photometric_model", as_photometric_model(self.photometric_model)
         )
         object.__setattr__(self, "tone", as_tone_mapping(self.tone))
+        try:
+            strength = float(self.eclipse_photo_strength)
+        except (TypeError, ValueError) as exc:
+            raise MoonlibError("eclipse_photo_strength must be between 0 and 1.") from exc
+        if not 0.0 <= strength <= 1.0:
+            raise MoonlibError("eclipse_photo_strength must be between 0 and 1.")
+        object.__setattr__(self, "eclipse_photo_strength", strength)
         if self.mirror not in ("none", "horizontal", "vertical"):
             raise MoonlibError(
                 "mirror must be 'none', 'horizontal' or 'vertical'; "
@@ -1679,6 +1690,9 @@ class MoonRender:
     handed; annotations must read the same window or their names will stand on
     different ground.  This is a Python object, not part of the JSON payload.
     """
+
+    disk_alpha: Optional[Any] = None
+    """Optional full-disk pixel coverage, as a uint8 alpha plane."""
 
     @property
     def height(self) -> int:

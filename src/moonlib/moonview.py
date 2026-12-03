@@ -19,10 +19,8 @@ lunar disk the way a camera or an eye at that site would receive it:
 Geometry conventions
 --------------------
 Everything is done in the ``MOON_ME`` frame, which is the frame the global
-LOLA/LROC rasters are gridded in; :mod:`moonlib.moon` reports libration in
-``IAU_MOON`` instead, and the two differ by the physical-libration offset of
-the principal axes.  The image is rendered **north up with selenographic east
-to the right**, which is how the near side appears from Earth: at first quarter
+LOLA/LROC rasters are gridded in. The image is rendered **north up with
+selenographic east to the right**, which is how the near side appears from Earth: at first quarter
 the sub-solar longitude is +90°, and a waxing Moon is lit on the right from the
 northern hemisphere.
 
@@ -51,8 +49,7 @@ from .frames import (
     angular_separation,
     body_position_moon_frame,
     direction_in_moon_frame,
-    moon_observer_range_km,
-    observer_direction_moon_frame,
+    observer_position_moon_frame,
     position_from_earth,
     vector_to_spherical,
 )
@@ -246,15 +243,13 @@ _SHADOW_BIAS_KM = 1.5e-3
 #: Hard ceiling on samples per ray, so a pathological ``shadow_steps`` (or a
 #: request from an old settings file) cannot turn one frame into an hour of
 #: marching.
-_MAX_SHADOW_SAMPLES = 512
+_MAX_SHADOW_SAMPLES = 1024
 
 #: Rays traced per band.  This, not the frame size, is what bounds peak memory:
 #: a 8000x8000 frame at 2x2 samples is 256 million rays, which used to be
 #: refused outright and now simply takes more bands.
-#: Ceiling on band threads, whatever the machine reports.  The work is
-#: memory-bandwidth bound well before it is core bound, so past a handful of
-#: threads the curve flattens.
-_MAX_BAND_WORKERS = 8
+#: Automatic worker budget. Explicit worker counts can use more bands.
+_DEFAULT_BAND_WORKER_LIMIT = 6
 #: How many bands a frame is cut into, when memory allows.  This is a property
 #: of the frame, *not* of the machine: the band size must not depend on how many
 #: threads happen to be available, or the same render would come out slightly
@@ -529,6 +524,7 @@ def view_geometry(
     earth_albedo: Optional[float] = None,
     *,
     viewpoint: Any = Viewpoint.EARTH,
+    geocentric: bool = False,
 ) -> MoonView:
     """Resolve the full illumination geometry of one instant.
 
@@ -551,6 +547,9 @@ def view_geometry(
         at the antipode of the geocentric Earth: the far side is in view, the
         Sun is unchanged, and the Earth used for earthshine is the mirror image
         of the real one.  See :class:`moonlib.models.Viewpoint`.
+    geocentric
+        Use Earth's centre for near-side camera direction and distance. The
+        observing site remains available for local conditions.
     """
     kind = as_viewpoint(viewpoint)
     site = Observer.from_value(observer)
@@ -588,10 +587,15 @@ def view_geometry(
         moon_elevation = None
     else:
         earth_direction = direction_in_moon_frame("EARTH", et)
-        observer_direction = observer_direction_moon_frame(et, site)
-        distance_km = moon_observer_range_km(et, site)
         earth_position = body_position_moon_frame("EARTH", et)
         earth_distance = float(np.linalg.norm(earth_position))
+        if geocentric:
+            observer_direction = earth_direction
+            distance_km = earth_distance
+        else:
+            observer_position = observer_position_moon_frame(et, site)
+            distance_km = float(np.linalg.norm(observer_position))
+            observer_direction = observer_position / distance_km
         # The Earth's phase angle is the Sun-Earth-Moon angle, which is *not*
         # the Moon's phase angle: it is the same triangle read from the other
         # vertex.
@@ -1495,7 +1499,8 @@ def _occlusion(
         return blocked
 
     here = points[subset]
-    along = directions if directions.ndim == 1 else directions[subset]
+    per_ray_direction = directions.ndim == 2
+    along = directions[subset] if per_ray_direction else directions
     del sin_elevation  # kept in the signature for every existing caller
     # The geometric schedule of the versions before 1.3.0.  A rise-limited
     # schedule was tried in 1.3.0 and again in 1.3.2: it made the far field of
@@ -1530,7 +1535,18 @@ def _occlusion(
     ceiling = _dem_ceiling_km(terrain.dem)
     remaining = np.ones(subset.size, dtype=bool)
     for step, distance in enumerate(distances):
+        # Compact only after half the batch has retired, amortising the copies.
+        # The remaining rays still use the same step and raster level.
+        live_count = np.count_nonzero(remaining)
+        if not live_count:
+            break
         _check_cancelled(cancel)
+        if live_count * 2 < remaining.size:
+            here = here[remaining]
+            subset = subset[remaining]
+            if per_ray_direction:
+                along = along[remaining]
+            remaining = np.ones(live_count, dtype=bool)
         sample_points = here + distance * along
         # One norm per step, shared by the ceiling test and the conversion:
         # np.linalg.norm walked the block a second time inside the conversion,
@@ -1547,14 +1563,14 @@ def _occlusion(
             outward = ((sample_points.dot(along) if along.ndim == 1 else
                         np.einsum("ij,ij->i", sample_points, along)) > 0.0)
             remaining &= ~((radius >= ceiling) & outward)
+            if not remaining.any():
+                break
         lon, lat = _spherical_from_cartesian(sample_points, radius)
         surface = reference + terrain.dem.sample(lon, lat, levels[step]) - _SHADOW_BIAS_KM
         inside = remaining & (radius < surface)
         if inside.any():
             blocked[subset[inside]] = True
             remaining &= ~inside
-            if not remaining.any():
-                break
     return blocked
 
 
@@ -1638,7 +1654,7 @@ def _band_workers(band_count: int, requested: int = 0) -> int:
     available = os.cpu_count() or 1
     if available <= 1:
         return 1
-    return max(1, min(available, band_count, _MAX_BAND_WORKERS))
+    return max(1, min(available, band_count, _DEFAULT_BAND_WORKER_LIMIT))
 
 
 def _band_rows(
@@ -1687,6 +1703,7 @@ def _shade_rays(
     steps: int,
     sky_shape: Optional[Tuple[int, int]] = None,
     eclipse: Optional[LunarEclipse] = None,
+    normal_terrain: Optional[MoonTerrain] = None,
     cancel: Optional[Any] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]:
     """Trace and shade one block of rays.
@@ -1704,6 +1721,9 @@ def _shade_rays(
     direct term is scaled by the visible fraction of the solar disc, and the
     umbra gains the atmosphere's refracted copper-and-turquoise glow.  ``None``
     is the ordinary Moon, bit for bit the path it was before this parameter.
+
+    *normal_terrain* supplies optional filtered normals for the direct solar
+    photometry. Visibility and ray intersections still use *terrain*.
     """
     del ground_km  # shadows march at the sub-sample footprint, not the pixel
     hit, points = _march_view_rays(
@@ -1799,10 +1819,22 @@ def _shade_rays(
     # The local phase angle follows the actual ray, so it sweeps about a degree
     # across the disk instead of being one global number.
     cos_phase = np.clip(np.einsum("ij,j->i", -view_direction, sun), -1.0, 1.0)
+    shade_mu, shade_mu0 = mu, mu0
+    if normal_terrain is not None:
+        filtered = np.asarray(normal_terrain.normals(lon, lat, level), dtype=np.float64)
+        filtered_mu = np.einsum("ij,ij->i", filtered, -view_direction)
+        filtered_mu0 = np.einsum("ij,j->i", filtered, sun)
+        # Use the filtered normal for direct brightness. Keep the original
+        # brightness when smoothing would turn the facet toward or away from
+        # the light or the camera, so the transition follows the raw terrain.
+        shade_mu = np.where(
+            (mu > 0.0) == (filtered_mu > 0.0), np.clip(filtered_mu, 0.0, 1.0), mu
+        )
+        shade_mu0 = np.where(lit == (filtered_mu0 > 0.0), filtered_mu0, mu0)
     disk_sun = disk_function(
         options.photometric_model,
-        mu0,
-        mu,
+        shade_mu0,
+        shade_mu,
         np.degrees(np.arccos(cos_phase)),
         roughness_deg=options.roughness_deg,
     )
@@ -1852,7 +1884,14 @@ def _shade_rays(
         earth_cosine = np.clip(
             np.einsum("ij,ij->i", normals, light["earth_direction"]), 0.0, 1.0
         )
-        direct = direct + albedo * light["refracted"] * earth_cosine[:, None]
+        earth_phase = np.degrees(np.arccos(np.clip(
+            np.einsum("ij,ij->i", -view_direction, light["earth_direction"]), -1.0, 1.0
+        )))
+        airlight = disk_function(
+            options.photometric_model, earth_cosine, mu, earth_phase,
+            roughness_deg=options.roughness_deg,
+        )
+        direct = direct + albedo * light["refracted"] * airlight[:, None]
         block["eclipse_visible_mean"] = float(np.mean(light["sun_visible"]))
         block["eclipse_visible_min"] = float(np.min(light["sun_visible"]))
         block["eclipse_refracted_peak"] = float(np.max(light["refracted"]))
@@ -1921,19 +1960,21 @@ def _render_bands(
     steps: int,
     eclipse: Optional[LunarEclipse] = None,
     cancel: Optional[Any] = None,
-) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    keep_disk_alpha: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any], Optional[np.ndarray]]:
     """Trace and shade a whole frame, one band of rows at a time.
 
     *band_directions* is called with ``(row_start, row_stop)`` and returns the
     unit view directions for that band, so the whole-disk camera and a targeted
     close-up camera share every line of the shading pipeline.
 
-    Returns ``(sunlit, earthshine, stats)`` with the two radiance fields at
-    *output* resolution, already box-averaged over the sub-samples.
+    Returns the two radiance fields, statistics and optional disk coverage
+    at output resolution, with the radiance box-averaged over the sub-samples.
     """
-    sunlit = np.empty((fine_height * fine_width, 3), dtype=np.float32)
-    earthlit = np.empty((fine_height * fine_width, 3), dtype=np.float32)
-    disk_mask = np.zeros((fine_height // samples, fine_width // samples), dtype=bool)
+    shape = (fine_height // samples, fine_width // samples)
+    sunlit = np.empty(shape + (3,), dtype=np.float32)
+    earthlit = np.empty_like(sunlit)
+    disk_mask = np.zeros(shape, dtype=np.uint8 if keep_disk_alpha else bool)
 
     stats: Dict[str, Any] = {
         "pyramid_level": int(level),
@@ -1955,6 +1996,11 @@ def _render_bands(
     }
     if eclipse is not None:
         stats["eclipse"] = eclipse.to_dict()
+    normal_terrain = None
+    if int(options.terrain_denoise) == 3:
+        normal_terrain = _terrain_with_denoised_level(
+            terrain, level, 1, preserve_relief=True
+        )
 
     hits = 0
     sums = {"sunlit": 0.0, "earthshine": 0.0}
@@ -1982,16 +2028,18 @@ def _render_bands(
             steps=steps,
             sky_shape=((row_stop - row_start), fine_width),
             eclipse=eclipse,
+            normal_terrain=normal_terrain,
             cancel=cancel,
         )
         mask = None
         if block["hits"]:
-            mask = hit.reshape(
-                (row_stop - row_start) // samples,
-                samples,
-                fine_width // samples,
-                samples,
-            ).any(axis=(1, 3))
+            hits_per_pixel = hit.reshape(
+                (row_stop - row_start) // samples, samples, fine_width // samples, samples,
+            )
+            if keep_disk_alpha:
+                mask = np.rint(255.0 * hits_per_pixel.mean(axis=(1, 3))).astype(np.uint8)
+            else:
+                mask = hits_per_pixel.any(axis=(1, 3))
         return row_start, row_stop, block_sunlit, block_earthlit, block, mask
 
     bands = [
@@ -1999,36 +2047,41 @@ def _render_bands(
         for start in range(0, fine_height, band_rows)
     ]
     workers = _band_workers(len(bands), int(options.band_workers or 0))
-    if workers > 1:
-        # Bands are independent by construction -- every constant the shading
-        # uses is computed frame-wide before the loop -- so they can be traced
-        # in any order.  Threads rather than processes: numpy drops the GIL for
-        # the array arithmetic that dominates here, while a process pool would
-        # have to copy the terrain to every worker.
+
+    def trace_in_order():
+        if workers == 1:
+            for span in bands:
+                yield trace(*span)
+            return
+
+        # Keep at most one band per worker queued. A slow band must not hold
+        # the rest of a 15k frame in completed futures while it catches up.
+        from collections import deque
         from concurrent.futures import ThreadPoolExecutor
 
         pool = ThreadPoolExecutor(max_workers=workers)
-        results = []
+        spans = iter(bands)
+        pending = deque(pool.submit(trace, *next(spans)) for _ in range(workers))
         try:
-            # Consumed as they finish rather than in one `list()` so that a
-            # cancellation can stop the loop: `cancel_futures` below then drops
-            # the bands that have not started yet, and at most the bands already
-            # running have to finish.
-            for result in pool.map(lambda span: trace(*span), bands):
-                results.append(result)
-                _check_cancelled(cancel)
+            while pending:
+                result = pending.popleft().result()
+                span = next(spans, None)
+                if span is not None:
+                    pending.append(pool.submit(trace, *span))
+                yield result
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
-    else:
-        results = []
-        for span in bands:
-            results.append(trace(*span))
-            _check_cancelled(cancel)
 
-    for row_start, row_stop, block_sunlit, block_earthlit, block, mask in results:
-        span = slice(row_start * fine_width, row_stop * fine_width)
-        sunlit[span] = block_sunlit
-        earthlit[span] = block_earthlit
+    for row_start, row_stop, block_sunlit, block_earthlit, block, mask in trace_in_order():
+        _check_cancelled(cancel)
+        span = slice(row_start // samples, row_stop // samples)
+        band_shape = ((row_stop - row_start) // samples, samples, shape[1], samples, 3)
+        if samples == 1:
+            sunlit[span] = block_sunlit.reshape(-1, shape[1], 3)
+            earthlit[span] = block_earthlit.reshape(-1, shape[1], 3)
+        else:
+            sunlit[span] = block_sunlit.reshape(band_shape).mean(axis=(1, 3))
+            earthlit[span] = block_earthlit.reshape(band_shape).mean(axis=(1, 3))
         if block["hits"]:
             if mask is not None:
                 disk_mask[row_start // samples: row_stop // samples, :] |= mask
@@ -2050,22 +2103,10 @@ def _render_bands(
                 stats["albedo_relative_mean"] = block["albedo_relative_mean"]
         stats["bands"] += 1
     stats["band_workers"] = int(workers)
-    del results
-
-    if samples > 1:
-        sunlit = sunlit.reshape(
-            fine_height // samples, samples, fine_width // samples, samples, 3
-        ).mean(axis=(1, 3))
-        earthlit = earthlit.reshape(
-            fine_height // samples, samples, fine_width // samples, samples, 3
-        ).mean(axis=(1, 3))
-    shape = (fine_height // samples, fine_width // samples)
-    sunlit_image = sunlit.reshape(shape + (3,))
-    earthlit_image = earthlit.reshape(shape + (3,))
 
     stats["frames_of_rays"] = int(fine_width * fine_height)
     stats["hits"] = int(hits)
-    stats["disk_pixels"] = int(disk_mask.sum())
+    stats["disk_pixels"] = int(np.count_nonzero(disk_mask))
     stats["disk_fraction_of_frame"] = (
         stats["disk_pixels"] / float(shape[0] * shape[1]) if shape[0] and shape[1] else 0.0
     )
@@ -2098,7 +2139,7 @@ def _render_bands(
     stats["earthshine_to_sunlit_ratio"] = float(ratio)
     if ratio > 0.0:
         stats["earthshine_magnitudes_below_sunlit"] = float(-2.5 * math.log10(ratio))
-    return sunlit_image, earthlit_image, stats
+    return sunlit, earthlit, stats, disk_mask if keep_disk_alpha else None
 
 
 #: The fraction of the lit pixels ``"top_mean"`` averages over.
@@ -2143,7 +2184,13 @@ def _exposure_anchor(positive: np.ndarray, meter: str) -> float:
         ordered = np.sort(positive)[::-1]
         count = max(1, int(round(_TOP_MEAN_FRACTION * ordered.size)))
         return float(ordered[:count].mean())
-    return float(np.percentile(positive, 99.9))
+    return float(np.percentile(positive, 99.9, overwrite_input=True))
+
+
+def _straight_disk_radiance(radiance: np.ndarray, alpha: np.ndarray) -> None:
+    """Recover the colour of partially covered limb pixels for straight alpha."""
+    edge = (alpha > 0) & (alpha < 255)
+    radiance[edge] *= (255.0 / alpha[edge])[:, None]
 
 
 def _finish_render(
@@ -2156,15 +2203,16 @@ def _finish_render(
     region: Optional["MoonRegion"] = None,
     exposure_hint: Optional[float] = None,
     terrain: Optional[MoonTerrain] = None,
+    cancel: Optional[Any] = None,
+    disk_alpha: Optional[np.ndarray] = None,
 ) -> MoonRender:
     """Expose, tone-map and package a traced frame.
 
-    *exposure_hint* is the anchor the previous frame of a *run* used; the anchor
-    this frame measured is pulled back to within :data:`EXPOSURE_SLEW_MAG` of it
-    so that a sequence cannot jump.  ``None`` -- a still -- is unmetered by it.
+    *exposure_hint* is the previous frame's anchor in an animation. Outside the
+    umbral phase, it limits the current anchor's change to :data:`EXPOSURE_SLEW_MAG`.
+    During the umbral phase, the meter follows the rapidly changing illumination.
     """
-    total = sunlit_image + earthlit_image
-
+    _check_cancelled(cancel)
     # Expose the sunlit surface, which is what a photographer meters for -- but
     # only while it actually dominates.  Within a day of new Moon the sunlit
     # sliver carries less light than the earthshine, and metering on it would
@@ -2196,14 +2244,23 @@ def _finish_render(
     stats["earthshine_gain"] = float(options.earthshine_gain)
     stats["earthshine_on"] = bool(options.earthshine)
     stats["earthshine_tint"] = [float(part) for part in options.earthshine_tint]
+    banded = (
+        sunlit_image.size >= 4096 * 4096 * 3
+        and as_tone_mapping(options.tone) is ToneMapping.SRGB
+    )
+    total = None if banded and reference is not None else sunlit_image + earthlit_image
     probe = reference if reference is not None else total
     positive = probe[probe > 0.0]
     anchor = (
         _exposure_anchor(positive, options.exposure_meter) if positive.size else 0.0
     )
+    del positive, probe
+    _check_cancelled(cancel)
     stats["exposure_anchor_raw"] = float(anchor)
+    magnitude = float((stats.get("eclipse") or {}).get("magnitude", 0.0))
     limited = False
-    if exposure_hint is not None and float(exposure_hint) > 0.0 and anchor > 0.0:
+    if (magnitude <= 0.0 and exposure_hint is not None
+            and float(exposure_hint) > 0.0 and anchor > 0.0):
         # A magnitude is a factor of 10 ** 0.4, not 10.
         limit = 10.0 ** (0.4 * EXPOSURE_SLEW_MAG)
         clamped = min(float(exposure_hint) * limit,
@@ -2218,20 +2275,38 @@ def _finish_render(
     exposure_scale *= float(2.0 ** options.exposure_ev)
     stats["exposure_scale"] = exposure_scale
     stats["exposure_meter"] = str(options.exposure_meter)
+    photo_strength = 0.0
+    if options.eclipse_photo_hdr and magnitude > 0.0:
+        # Keep the grade near both contacts with totality. Deeper in the
+        # umbra, the meter already exposes for the dark Moon.
+        entering = float(np.clip(magnitude / 0.32, 0.0, 1.0))
+        totality = float(np.clip((magnitude - 0.99) / 0.12, 0.0, 1.0))
+        into_shadow = entering ** 2 * (3.0 - 2.0 * entering)
+        into_totality = totality ** 2 * (3.0 - 2.0 * totality)
+        photo_strength = options.eclipse_photo_strength * into_shadow * (1.0 - 0.48 * into_totality)
+    stats["eclipse_hdr_strength"] = photo_strength
 
-    display = apply_tone_mapping(
-        total,
-        tone=options.tone,
-        exposure_ev=options.exposure_ev,
-        auto_exposure=options.auto_exposure,
-        reference=reference,
-        asinh_softening=options.asinh_softening,
-        # The exposure computed just above, *handed over* rather than derived
-        # again: metering twice meant the pixels were always exposed on the
-        # 99.9th percentile whatever `exposure_meter` said, so an animation's
-        # steady statistic reached `stats` and stopped there.
-        scale=exposure_scale,
-    )
+    if banded:
+        display = total if total is not None else np.empty_like(sunlit_image)
+        for top in range(0, display.shape[0], 128):
+            _check_cancelled(cancel)
+            rows = slice(top, top + 128)
+            radiance = sunlit_image[rows] + earthlit_image[rows] if total is None else total[rows]
+            if disk_alpha is not None:
+                _straight_disk_radiance(radiance, disk_alpha[rows])
+            display[rows] = apply_tone_mapping(
+                radiance, tone=options.tone, scale=exposure_scale,
+                eclipse_hdr_strength=photo_strength,
+            )
+    else:
+        if disk_alpha is not None:
+            _straight_disk_radiance(total, disk_alpha)
+        display = apply_tone_mapping(
+            total, tone=options.tone, auto_exposure=options.auto_exposure,
+            asinh_softening=options.asinh_softening, scale=exposure_scale,
+            eclipse_hdr_strength=photo_strength,
+        )
+    _check_cancelled(cancel)
     return MoonRender(
         view=view,
         settings=options,
@@ -2241,6 +2316,7 @@ def _finish_render(
         stats=stats,
         region=region,
         terrain=terrain,
+        disk_alpha=disk_alpha,
     )
 
 
@@ -2272,6 +2348,7 @@ def render_moon(
     progress: Optional[Any] = None,
     cancel: Optional[Any] = None,
     exposure_hint: Optional[float] = None,
+    keep_disk_alpha: bool = False,
 ) -> MoonRender:
     """Render the whole lunar disk as it appears from *observer* at *when*.
 
@@ -2298,11 +2375,11 @@ def render_moon(
         true the render stops with :class:`MoonlibError` instead of tracing a
         frame the caller has stopped waiting for.
     exposure_hint
-        The radiance anchor the previous frame of a run was exposed on, from
-        its ``stats["exposure_anchor"]``.  The anchor measured here is pulled
-        back to within :data:`EXPOSURE_SLEW_MAG` of it, which is what keeps a
-        sequence from jumping between frames; see that constant.  ``None`` --
-        a one-off picture -- leaves the exposure exactly where it was.
+        The previous animation frame's ``stats["exposure_anchor"]``. Outside
+        the umbral phase it limits the change to :data:`EXPOSURE_SLEW_MAG`.
+        Pass ``None`` to meter a still independently.
+    keep_disk_alpha
+        Return subpixel lunar coverage and straight colour for transparent exports.
 
     Returns
     -------
@@ -2333,7 +2410,7 @@ def render_moon(
     if terrain is None:
         terrain = open_terrain(progress=progress)
 
-    eclipse = eclipse_state(view.et)
+    eclipse = None if view.artificial_light else eclipse_state(view.et)
     forward, right, up = _camera_basis(view)
     if options.mirror == "horizontal":
         right = -right
@@ -2362,15 +2439,14 @@ def render_moon(
         if terrain.albedo is not None
         else 0
     )
-    terrain = _terrain_with_denoised_level(
-        terrain, level, int(options.terrain_denoise)
-    )
+    if int(options.terrain_denoise) in (1, 2):
+        terrain = _terrain_with_denoised_level(terrain, level, int(options.terrain_denoise))
     steps = _estimate_ray_steps(
         origin, forward, right, up, columns, rows, 1.0, terrain, level, options
     )
 
     build_band = _band_direction_builder(forward, right, up, columns, rows)
-    sunlit, earthlit, stats = _render_bands(
+    sunlit, earthlit, stats, disk_alpha = _render_bands(
         origin,
         terrain,
         view,
@@ -2387,12 +2463,13 @@ def render_moon(
         steps=steps,
         eclipse=eclipse,
         cancel=cancel,
+        keep_disk_alpha=keep_disk_alpha,
     )
     stats["apparent_diameter_pixels"] = float(
         options.disk_fraction * min(options.width, options.height)
     )
     return _finish_render(view, options, sunlit, earthlit, stats,
-                          exposure_hint=exposure_hint)
+                          exposure_hint=exposure_hint, cancel=cancel, disk_alpha=disk_alpha)
 
 
 def _band_direction_builder(
@@ -2422,16 +2499,25 @@ def _validate_settings(options: MoonRenderSettings) -> None:
         raise MoonlibError("disk_fraction must lie in [0.05, 1.0].")
     if options.ray_steps_min > options.ray_steps_max:
         raise MoonlibError("ray_steps_min must not exceed ray_steps_max.")
-    if int(options.terrain_denoise) not in (0, 1, 2):
-        raise MoonlibError("terrain_denoise must be 0 (off), 1 (light) or 2 (strong).")
+    if int(options.terrain_denoise) not in (0, 1, 2, 3):
+        raise MoonlibError(
+            "terrain_denoise must be 0 (off), 1 (light), 2 (strong) or 3 (normals only)."
+        )
 
 
-def _median3x3_level(array: Any, passes: int) -> np.ndarray:
+def _median3x3_level(
+    array: Any,
+    passes: int,
+    *,
+    relief_limit: Optional[float] = None,
+    wrap_longitude: bool = False,
+) -> np.ndarray:
     """A banded 3x3 median over one DEM level.
 
     The filter is applied in row bands with a one-row halo so a full-disk level
     (tens of millions of samples) never needs nine full arrays in memory at
-    once.  One pass is the light setting; two passes are the strong one.
+    once. With a relief limit, the median has progressively less influence
+    as its difference from the raw sample grows, leaving larger relief intact.
     """
     source = np.asarray(array)
     for _ in range(max(0, int(passes))):
@@ -2443,7 +2529,11 @@ def _median3x3_level(array: Any, passes: int) -> np.ndarray:
             low = max(0, start - 1)
             high = min(height, stop + 1)
             block = source[low:high]
-            padded = np.pad(block, ((1, 1), (1, 1)), mode="edge")
+            if wrap_longitude:
+                rows_padded = np.pad(block, ((1, 1), (0, 0)), mode="edge")
+                padded = np.pad(rows_padded, ((0, 0), (1, 1)), mode="wrap")
+            else:
+                padded = np.pad(block, ((1, 1), (1, 1)), mode="edge")
             rows = high - low
             stack = np.stack(
                 [
@@ -2454,13 +2544,17 @@ def _median3x3_level(array: Any, passes: int) -> np.ndarray:
                 axis=0,
             )
             smoothed = np.median(stack, axis=0)
+            if relief_limit is not None:
+                residual = smoothed - block
+                weight = np.clip(1.0 - np.abs(residual) / relief_limit, 0.0, 1.0)
+                smoothed = np.where(np.isfinite(residual), block + residual * weight, block)
             out[start:stop] = smoothed[start - low:stop - low]
         source = out
     return np.asarray(source, dtype=np.float32)
 
 
 def _terrain_with_denoised_level(
-    terrain: MoonTerrain, level: int, passes: int
+    terrain: MoonTerrain, level: int, passes: int, *, preserve_relief: bool = False
 ) -> MoonTerrain:
     """A shallow terrain copy whose *level* has been median-filtered.
 
@@ -2472,11 +2566,23 @@ def _terrain_with_denoised_level(
     if passes <= 0:
         return terrain
     level = max(0, min(int(level), terrain.dem.n_levels - 1))
-    key = (level, int(passes))
+    key = (level, int(passes), preserve_relief)
     cache = getattr(terrain, "_denoise_cache", None)
     if cache is not None and key in cache:
         return cache[key]
-    filtered = _median3x3_level(terrain.dem.level(level), passes)
+    relief_limit = None
+    if preserve_relief:
+        # At 59 m spacing the median can adjust a sample by at most 1.8 m.
+        # Bound corrections in km and convert to the raster's stored units.
+        scale = abs(terrain.dem.scale)
+        if scale == 0:
+            return terrain
+        relief_limit = min(0.010, 0.12 * terrain.dem.km_per_pixel(level)) / scale
+    filtered = _median3x3_level(
+        terrain.dem.level(level), passes,
+        relief_limit=relief_limit,
+        wrap_longitude=preserve_relief and not terrain.dem.is_regional,
+    )
     levels = list(terrain.dem.levels)
     levels[level] = filtered
     dem = replace(terrain.dem, levels=levels)
@@ -2520,6 +2626,7 @@ def render_region(
     arcsec_per_pixel: Optional[float] = None,
     cancel: Optional[Any] = None,
     exposure_hint: Optional[float] = None,
+    reference_target: bool = False,
 ) -> MoonRender:
     """Simulate a telescope close-up of one selenographic area.
 
@@ -2578,6 +2685,9 @@ def render_region(
         for and the pixel count follows.  This is the parameter to use when the
         point of the render is to match a particular camera, since it is the
         plate scale rather than the pixel count that decides what is resolved.
+    reference_target
+        Aim at the reference sphere so a ground-projected frame can use a
+        fixed camera while the terrain window is selected.
     settings, terrain, progress
         As for :func:`render_moon`; ``disk_fraction`` is ignored here.
 
@@ -2687,11 +2797,14 @@ def render_region(
     observer_position = float(view.distance_km) * np.asarray(
         view.observer_direction, dtype=np.float64
     )
-    region = region_geometry(view, lon_deg, lat_deg, span_km, options, terrain)
+    region = region_geometry(
+        view, lon_deg, lat_deg, span_km, options, terrain,
+        reference_target=reference_target,
+    )
     if cover_km is not None:
         object.__setattr__(region, "covering_diameter_km", float(cover_km))
 
-    to_target = _target_vector(lon_deg, lat_deg, terrain) - observer_position
+    to_target = _target_vector(lon_deg, lat_deg, None if reference_target else terrain) - observer_position
     distance = float(np.linalg.norm(to_target))
     forward = to_target / distance
     pole = np.array([0.0, 0.0, 1.0])
@@ -2750,9 +2863,8 @@ def render_region(
         if terrain.albedo is not None
         else 0
     )
-    terrain = _terrain_with_denoised_level(
-        terrain, level, int(options.terrain_denoise)
-    )
+    if int(options.terrain_denoise) in (1, 2):
+        terrain = _terrain_with_denoised_level(terrain, level, int(options.terrain_denoise))
     steps = _estimate_ray_steps(
         observer_position, forward, right, up, columns, rows, 1.0,
         terrain, level, options,
@@ -2763,9 +2875,9 @@ def render_region(
         else ("global pyramid (no window covers this frame)"
               if footprint is not None else "global pyramid")
     )
-    eclipse = eclipse_state(view.et)
+    eclipse = None if view.artificial_light else eclipse_state(view.et)
 
-    sunlit, earthlit, stats = _render_bands(
+    sunlit, earthlit, stats, _ = _render_bands(
         observer_position,
         terrain,
         view,
@@ -3147,6 +3259,7 @@ def selection_correction(
     aspect: float = 1.0,
     rotation_deg: float = 0.0,
     terrain: Optional[MoonTerrain] = None,
+    ground_box: Optional[Tuple[float, float, float, float]] = None,
 ) -> SelectionCorrection:
     """Build the inverse-projected selection for a projection-corrected tile.
 
@@ -3154,7 +3267,8 @@ def selection_correction(
     tangent frame) of the ground footprint of the ordinary sky box.  Its
     preimage under the sky-to-ground map is the irregular shape the page draws;
     exporting the ground rectangle itself is the projection-corrected model
-    with four straight sides.
+    with four straight sides. An explicit ground_box uses the supplied
+    tangent-plane bounds directly.
     """
     fov = float(fov_radius_arcsec)
     if not math.isfinite(fov) or not (0.5 <= fov <= 3600.0):
@@ -3169,37 +3283,42 @@ def selection_correction(
     right, up, up0, u, v = _selection_ground_frame(
         camera, float(lon_deg), float(lat_deg), float(rotation_deg)
     )
-    half_w, half_h = _sky_half_angles(fov, float(aspect))
+    if ground_box is not None:
+        if len(ground_box) != 4 or not all(math.isfinite(value) for value in ground_box):
+            raise MoonlibError("ground_box must be four finite numbers.")
+        x0, x1, y0, y1 = ground_box
+    else:
+        half_w, half_h = _sky_half_angles(fov, float(aspect))
 
-    # Measure the ordinary box's ground footprint.  The extrema of a smooth map
-    # over a rectangle lie on its boundary, but a small interior grid costs
-    # little and keeps a strongly tilted frame honest.
-    edge = np.linspace(-1.0, 1.0, 161)
-    one = np.ones_like(edge)
-    boundary = np.concatenate([
-        np.stack([edge * math.tan(half_w), -one * math.tan(half_h)], axis=1),
-        np.stack([one * math.tan(half_w), edge * math.tan(half_h)], axis=1),
-        np.stack([-edge * math.tan(half_w), one * math.tan(half_h)], axis=1),
-        np.stack([-one * math.tan(half_w), -edge * math.tan(half_h)], axis=1),
-    ], axis=0)
-    grid = np.linspace(-1.0, 1.0, 9)
-    gu, gv = np.meshgrid(grid * math.tan(half_w), grid * math.tan(half_h))
-    tan_u = np.concatenate([boundary[:, 0], gu.ravel()])
-    tan_v = np.concatenate([boundary[:, 1], gv.ravel()])
-    x, y, _lon, _lat, cos_theta = _sky_ground_coordinates(
-        camera, right, up, up0, u, v, tan_u, tan_v
-    )
-    # Near the limb a box can have rays that miss the sphere.  Those samples
-    # are not part of the visible ground; dropping them lets a tile straddling
-    # the edge print instead of failing outright.  Too few usable samples still
-    # mean the selection is effectively on the far side.
-    finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(cos_theta)
-    if int(np.count_nonzero(finite)) < 8:
-        raise MoonlibError(
-            "the selection extends past the lunar limb; shrink it or move it inward."
+        # Measure the ordinary box's ground footprint.  The extrema of a smooth map
+        # over a rectangle lie on its boundary, but a small interior grid costs
+        # little and keeps a strongly tilted frame honest.
+        edge = np.linspace(-1.0, 1.0, 161)
+        one = np.ones_like(edge)
+        boundary = np.concatenate([
+            np.stack([edge * math.tan(half_w), -one * math.tan(half_h)], axis=1),
+            np.stack([one * math.tan(half_w), edge * math.tan(half_h)], axis=1),
+            np.stack([-edge * math.tan(half_w), one * math.tan(half_h)], axis=1),
+            np.stack([-one * math.tan(half_w), -edge * math.tan(half_h)], axis=1),
+        ], axis=0)
+        grid = np.linspace(-1.0, 1.0, 9)
+        gu, gv = np.meshgrid(grid * math.tan(half_w), grid * math.tan(half_h))
+        tan_u = np.concatenate([boundary[:, 0], gu.ravel()])
+        tan_v = np.concatenate([boundary[:, 1], gv.ravel()])
+        x, y, _lon, _lat, cos_theta = _sky_ground_coordinates(
+            camera, right, up, up0, u, v, tan_u, tan_v
         )
-    x0, x1 = float(np.min(x[finite])), float(np.max(x[finite]))
-    y0, y1 = float(np.min(y[finite])), float(np.max(y[finite]))
+        # Near the limb a box can have rays that miss the sphere.  Those samples
+        # are not part of the visible ground; dropping them lets a tile straddling
+        # the edge print instead of failing outright.  Too few usable samples still
+        # mean the selection is effectively on the far side.
+        finite = np.isfinite(x) & np.isfinite(y) & np.isfinite(cos_theta)
+        if int(np.count_nonzero(finite)) < 8:
+            raise MoonlibError(
+                "the selection extends past the lunar limb; shrink it or move it inward."
+            )
+        x0, x1 = float(np.min(x[finite])), float(np.max(x[finite]))
+        y0, y1 = float(np.min(y[finite])), float(np.max(y[finite]))
     if not (x1 > x0 and y1 > y0):
         raise MoonlibError("the selection has no measurable ground extent.")
 
@@ -3380,7 +3499,8 @@ def selection_ellipse_geometry(
     # sub-observer point.  A larger angular distance would put part of the
     # patch on the hidden hemisphere -- the case the old sky ellipse called
     # "out of bounds".
-    max_delta = math.acos(min(1.0, max(0.0, far / reference)))
+    limb = math.acos(min(1.0, reference / float(view.distance_km)))
+    max_delta = max(0.0, limb - math.asin(far / reference))
     centre = _tangent_basis(float(lon_deg), float(lat_deg))[0]
     cos_delta = float(np.dot(centre, sub))
     delta = math.acos(max(-1.0, min(1.0, cos_delta)))
@@ -3587,6 +3707,8 @@ def selection_tile(
     corrected: bool = False,
     round_base: bool = False,
     ground_box: Optional[Tuple[float, float, float, float]] = None,
+    texture_sampler: Any = None,
+    finish_tile: Any = None,
 ) -> TerrainTile:
     """Cut one selection out of the DEM as a closed, flat-bottomed 3D tile.
 
@@ -3649,6 +3771,12 @@ def selection_tile(
         The top is sampled on a square-to-disk grid, the perimeter is circular
         and the flat bottom is a circle, so a slicer sees a round model.  This
         implies *corrected* and *projection*.
+    texture_sampler
+        Optional callback receiving the top-grid longitude, latitude, DEM
+        height and albedo. It returns the texture and its photo coverage.
+    finish_tile
+        Optional callback receiving the tile and its longitude, latitude and
+        DEM height grids. It returns the final tile after any geometric trim.
 
     Returns
     -------
@@ -3701,7 +3829,7 @@ def selection_tile(
 
     if terrain is None:
         terrain = open_terrain()
-    camera = _region_camera(view, float(lon_deg), float(lat_deg), terrain)
+    camera = _region_camera(view, float(lon_deg), float(lat_deg), None if ground_box is not None else terrain)
     # The camera must actually see the target.  Without this check a selection
     # on the hidden hemisphere would still produce a tile -- of the *near* side
     # hit by the same line of sight, which is a different piece of ground.
@@ -4088,6 +4216,9 @@ def selection_tile(
                     texture = array[..., :3]
         except Exception:  # pragma: no cover - a minimal test terrain
             texture = None
+    photo_coverage = None
+    if texture_sampler is not None:
+        texture, photo_coverage = texture_sampler(lon, lat, heights, texture)
     base_z = min_h - base_depth
     if projection:
         z_top_km = heights * cos_theta - base_z
@@ -4225,7 +4356,9 @@ def selection_tile(
         info["corrected_fov_radius_arcsec"] = float(correction.fov_radius_arcsec)
         info["corrected_aspect"] = float(correction.aspect)
         info["ground_box_km"] = list(correction.ground_box)
-    return TerrainTile(
+    if photo_coverage is not None:
+        info["photo_coverage"] = photo_coverage
+    tile = TerrainTile(
         vertices=vertices,
         faces=all_faces,
         info=info,
@@ -4233,7 +4366,9 @@ def selection_tile(
         top_resolution=(int(nx), int(ny)),
         top_count=int(nx * ny),
         n_top_faces=int(top_faces.shape[0]),
+        texture_grid_uv=texture_sampler is not None,
     )
+    return tile if finish_tile is None else finish_tile(tile, lon, lat, heights)
 
 
 def region_terrain(
@@ -4652,6 +4787,8 @@ def region_geometry(
     span_km: float,
     settings: Optional[MoonRenderSettings] = None,
     terrain: Optional[MoonTerrain] = None,
+    *,
+    reference_target: bool = False,
 ) -> "MoonRegion":
     """Resolve the viewing and illumination geometry of a close-up target.
 
@@ -4663,7 +4800,7 @@ def region_geometry(
 
     options = settings or MoonRenderSettings()
     normal = np.asarray(spherical_to_vector(float(lat_deg), float(lon_deg)))
-    target = _target_vector(lon_deg, lat_deg, terrain)
+    target = _target_vector(lon_deg, lat_deg, None if reference_target else terrain)
 
     observer_position = float(view.distance_km) * np.asarray(
         view.observer_direction, dtype=np.float64
@@ -4817,6 +4954,24 @@ def _earthshine_radiance(
 # ---------------------------------------------------------------------------
 # tone mapping
 # ---------------------------------------------------------------------------
+def eclipse_photo_exposure(exposed: np.ndarray, strength: float) -> np.ndarray:
+    """Compress eclipse exposures while preserving the balance of RGB channels.
+
+    The shadow lift and the linear term keep detail at both ends of the
+    exposure. Full strength maps reference white to 0.66 in linear light.
+    One gain per pixel preserves the copper and turquoise hues.
+    """
+    if strength <= 0.0:
+        return exposed
+    pixels = np.maximum(exposed, 0.0)
+    peak = np.max(pixels, axis=-1)
+    curve = 220.0
+    shadow = np.arcsinh(curve * peak) / math.asinh(curve)
+    mapped = 0.54 * shadow + 0.12 * peak
+    gain = np.divide(mapped, peak, out=np.ones_like(peak), where=peak > 0.0)
+    return pixels * (1.0 + strength * (gain - 1.0))[..., None]
+
+
 def apply_tone_mapping(
     radiance: np.ndarray,
     *,
@@ -4827,6 +4982,7 @@ def apply_tone_mapping(
     asinh_softening: float = 1.0e-3,
     key: float = 1.0,
     scale: Optional[float] = None,
+    eclipse_hdr_strength: float = 0.0,
 ) -> np.ndarray:
     """Map linear radiance onto displayable values in ``[0, 1]``.
 
@@ -4859,6 +5015,8 @@ def apply_tone_mapping(
         ``stats`` while the animation it was added for kept flickering: the
         statistic an animation needs is not the one this default computes.
         ``None`` keeps the historical behaviour (meter here, on *reference*).
+    eclipse_hdr_strength
+        Blend of the eclipse photographic curve in exposed RGB, from 0 to 1.
     """
     kind = as_tone_mapping(tone)
     data = np.asarray(radiance, dtype=np.float64)
@@ -4873,6 +5031,8 @@ def apply_tone_mapping(
             if positive.size:
                 factor *= 1.0 / float(np.percentile(positive, 99.9))
     exposed = np.maximum(data * factor, 0.0)
+    if eclipse_hdr_strength > 0.0:
+        exposed = eclipse_photo_exposure(exposed, eclipse_hdr_strength)
 
     if kind is ToneMapping.LINEAR:
         out = exposed

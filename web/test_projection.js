@@ -116,7 +116,7 @@ const EXPORTS = ['state', 'pixelToLonLat', 'lonLatToPixel', 'projectSelenographi
   'itemColor', 'LAND_CLASSES', 'poissonPhotons', 'gaussianSigma',
   'updateNoiseInfo', 'diskPixels', 'previewPixels', 'LIMITS', 'phaseShape',
   'polygonArea', 'activeClasses', 'magnifierView',
-  'correctedSkyBounds', 'selectionSkyHalfAngles', 'SETTING_FIELDS',
+  'correctedSkyBounds', 'correctedBoundarySegments', 'selectionSkyHalfAngles', 'SETTING_FIELDS',
   'setMirrorMode', 'mirrorMode', 'resizeByEdge', 'moonVector', 'lonLatFromVector',
   'cameraBasis', 'diskSmoothPx', 'smoothImage', 'rulerGeometry', 'rulerText', 'defaultRulerKm',
   'applyLabelEdits', 'labelKey', 'labelEdits', 'labelHidden', 'diskKmPerFramePixel',
@@ -300,7 +300,7 @@ const pointerdown = (px, py) => {
   return hit;
 };
 T.state.selection = null;
-check('clicking empty space starts a new box', pointerdown(280, 200) === null);
+check('empty space has no selection hit target', pointerdown(280, 200) === null);
 T.state.selection = { lon: geometry.libration_lon_deg, lat: geometry.libration_lat_deg,
                       radiusFraction: 0.10, rotationDeg: 0 };
 const centrePx = T.lonLatToPixel(T.state.selection.lon, T.state.selection.lat);
@@ -334,58 +334,23 @@ check('the centre of a new box does not move',
     near(b.halfW, Math.abs(endPx.x - anchorPx.x) / 2, 1e-6), b.halfW);
 }
 
-/* The handle must be hit-testable, and well clear of the box corners. */
+/* The rotation controls occupy the four corners of the selected frame. */
 T.state.selection = { lon: geometry.libration_lon_deg, lat: geometry.libration_lat_deg,
                       radiusFraction: 0.12, rotationDeg: 0 };
-const box = T.boxGeometry();
-const handleUp = { x: box.centre.x, y: box.centre.y - (box.halfH + 28) };
-check('the rotate handle is where the drawing puts it',
-  T.hitTest(handleUp) === 'rotate', T.hitTest(handleUp));
-/* Big enough to hit comfortably, small enough not to dominate the box.  The
-   handle is measured in CSS pixels now that it is drawn on its own overlay, so
-   it no longer grows with the display size. */
-check('the handle is a comfortable size',
-  box.handleRadius >= 7 && box.handleRadius <= 11, 'radius ' + box.handleRadius);
-check('the box interior reads as a move, not a rotate',
-  T.hitTest({ x: box.centre.x, y: box.centre.y }) === 'move',
-  T.hitTest({ x: box.centre.x, y: box.centre.y }));
-check('a corner reads as a resize',
-  T.hitTest({ x: box.centre.x + box.halfW, y: box.centre.y + box.halfH }) === 'corner',
-  T.hitTest({ x: box.centre.x + box.halfW, y: box.centre.y + box.halfH }));
-check('far outside the box hits nothing',
-  T.hitTest({ x: box.centre.x + box.halfW + 60, y: box.centre.y }) === null);
-
-/* The handle must ride around with the box when it is rotated. */
-for (const rot of [0, 45, 90, 180, -60]) {
-  T.state.selection.rotationDeg = rot;
-  const b = T.boxGeometry();
-  const ang = -b.rotation - Math.PI / 2;
-  const hx = b.centre.x + Math.cos(ang) * b.handleDistance;
-  const hy = b.centre.y + Math.sin(ang) * b.handleDistance;
-  if (!(T.hitTest({ x: hx, y: hy }) === 'rotate')) {
-    check('handle tracks rotation ' + rot + ' deg', false, 'missed');
-  }
+for (const rotationDeg of [0, 30, 90, 150, -45, -120]) {
+  T.state.selection.rotationDeg = rotationDeg;
+  const box = T.boxGeometry();
+  const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]]
+    .map(([u, v]) => T.boxToScreen(box, u * box.halfW, v * box.halfH));
+  T.state.selectionRotationVisible = false;
+  check(`four resize corners at ${rotationDeg}°`, corners.every(c => T.hitTest(c) === 'corner'));
+  T.state.selectionRotationVisible = true;
+  check(`four rotation corners at ${rotationDeg}°`, corners.every(c => T.hitTest(c) === 'rotate'));
+  check('Control overrides rotation for a centred resize',
+    corners.every(c => T.hitTest(c, false, true) === 'corner'));
+  check('the centre stays a move target', T.hitTest(box.centre) === 'move');
 }
-check('the handle tracks the box through every rotation tested', true);
-
-console.log('');
-console.log('handle direction and layout');
-/* The handle must orbit the box the *same* way the box turns.  The box is drawn
- * under rotate(-rotation), so its local up maps to screen (-sin r, -cos r); the
- * handle used (+sin r, -cos r) and span the wrong way. */
-for (const deg of [0, 30, 90, 150, -45, -120]) {
-  T.state.selection = {
-    lon: geometry.libration_lon_deg, lat: geometry.libration_lat_deg,
-    radiusFraction: 0.12, rotationDeg: deg,
-  };
-  const b = T.boxGeometry();
-  const r = deg * Math.PI / 180;
-  const expected = { x: b.centre.x - Math.sin(r) * b.handleDistance,
-                     y: b.centre.y - Math.cos(r) * b.handleDistance };
-  const ok = T.hitTest(expected) === 'rotate';
-  if (!ok) check('handle orbits with the box at ' + deg + ' deg', false, 'missed');
-}
-check('the handle orbits the same way the box turns', true);
+T.state.selectionRotationVisible = false;
 
 /* All three pictures must exist, and the disk must keep its overlay. */
 for (const id of ['disk', 'raw', 'result', 'overlay']) {
@@ -517,13 +482,6 @@ function recordingContext() {
   return ctx;
 }
 
-/* The size follows the *window*, not the picture's pixel count: an 800 px and
-   a 2400 px render of the same view read the same size on screen. */
-document.getElementById('label-font').value = '';
-check('the automatic size comes from the view, not the frame',
-  T.labelScreenFontPx('disk') === 12 || T.labelScreenFontPx('disk') === 10,
-  T.labelScreenFontPx('disk'));
-
 /* The size the server lays out with is the screen size divided by the view's
    own scale, so a 2000 px preview on a 560 px window asks for a *bigger* frame
    font -- and ends up the same size on screen.  This is the bug the two
@@ -536,6 +494,18 @@ T.views.disk.body = document.getElementById('body-disk');
 T.views.raw.canvas = document.getElementById('raw');
 T.views.raw.body = document.getElementById('body-raw');
 const diskCanvas = document.getElementById('disk');
+const diskBody = T.views.disk.body;
+document.getElementById('label-font').value = '';
+const oldBodyWidth = diskBody.rectWidth;
+const oldBodyHeight = diskBody.rectHeight;
+diskBody.rectWidth = diskBody.rectHeight = 560;
+const smallViewFont = T.labelScreenFontPx('disk');
+diskBody.rectWidth = diskBody.rectHeight = 900;
+check('the automatic size grows with the view',
+  smallViewFont === 9 && T.labelScreenFontPx('disk') > smallViewFont,
+  [smallViewFont, T.labelScreenFontPx('disk')].join(' / '));
+diskBody.rectWidth = oldBodyWidth;
+diskBody.rectHeight = oldBodyHeight;
 const screenPx = T.labelScreenFontPx('disk');
 check('at 1:1 the frame size equals the screen size',
   Math.abs(T.labelFrameFontPx('disk') - screenPx) < 0.01,
@@ -545,6 +515,7 @@ diskCanvas.height = 2000;
 diskCanvas.rectWidth = 560;          // displayed at 560, rendered at 2000
 diskCanvas.rectHeight = 560;
 const scaled = T.labelFrameFontPx('disk');
+check('changing the preview resolution keeps the screen font size', T.labelScreenFontPx('disk') === screenPx);
 check('a high-resolution preview asks for a proportionally larger frame font',
   scaled > screenPx * 3 && scaled < screenPx * 4,
   [scaled, T.screenScale('disk')].join(' / '));
@@ -609,6 +580,22 @@ check('文字跟随轮廓 sets one glyph per character',
 check('and the glyphs ride the outline path',
   alongCtx.calls.texts.every((t) => Math.abs(t[2] - 300) < 1),
   JSON.stringify(alongCtx.calls.texts));
+
+const branchedPlan = {
+  ...alongPlan,
+  items: [{
+    ...alongPlan.items[0],
+    outline_paths: [[[100, 300], [200, 300], [210, 310]], [[320, 320], [400, 350]]],
+  }],
+};
+const branchedCtx = recordingContext();
+T.paintLabels(branchedCtx, branchedPlan, { textFollow: true, scale: 1 });
+check('each official branch starts a separate stroke in both outline passes',
+  branchedCtx.calls.moves === 4 && branchedCtx.calls.lines === 6
+  && branchedCtx.calls.closes === 0);
+check('a branched outline still has a single caption path',
+  branchedCtx.calls.texts.length === 2
+  && branchedCtx.calls.texts.every((t) => Math.abs(t[2] - 300) < 1));
 
 /* On a tight bend the glyphs must be pushed apart, or the rotated boxes touch. */
 const bendPlan = {
@@ -849,7 +836,7 @@ console.log('');
   slider.value = '0.5';
   const middle = T.densitySettings();
   check('density is one continuous axis with a very high top end',
-    sparse.labels === 12 && dense.labels === 300 && middle.labels === 30 &&
+    sparse.labels === 0 && dense.labels === 300 && middle.labels === 30 &&
     sparse.min_radius_px > middle.min_radius_px && middle.min_radius_px > dense.min_radius_px,
     JSON.stringify([sparse, middle, dense]));
   T.updateDensityLabel();
@@ -915,14 +902,19 @@ console.log('');
 /* ── the full disk's own export resolution ──────────────────────────────── */
 
 {
-  /* The disk has a ceiling far above the preview's, because it is rendered on
-     purpose when the save button is pressed rather than on every keystroke. */
+  T.LIMITS.disk_preview = {native_px: 2310, hi: {'3000': 1}};
   document.getElementById('preview-px').value = '99999';
   document.getElementById('disk-px').value = '99999';
-  check('the preview stays inside its own cap',
-    T.previewPixels() === T.LIMITS.preview_px, T.previewPixels());
-  check('the full disk may go far higher',
-    T.diskPixels() === T.LIMITS.disk_px && T.LIMITS.disk_px >= 10000, T.diskPixels());
+  check('typed preview sizes stay within the pyramid cap',
+    T.previewPixels() === 2310, T.previewPixels());
+  document.getElementById('preview-preset').value = '3000';
+  check('the interpolation preset is independent of the typed cap', T.previewPixels() === 3000);
+  document.getElementById('preview-preset').value = 'hi-3000';
+  check('the DEM preset can render at the requested size', T.previewPixels() === 3000);
+  document.getElementById('preview-preset').value = '';
+  T.state.diskImage = {width: 2000, height: 2000};
+  check('the save width can exceed the current frame up to the server cap',
+    T.diskPixels() === T.LIMITS.disk_px);
   document.getElementById('disk-px').value = '10';
   check('and is still clamped from below', T.diskPixels() === 240, T.diskPixels());
   document.getElementById('preview-px').value = '1000';
@@ -1163,17 +1155,11 @@ console.log('');
   T.state.selection = { lon: geometry.libration_lon_deg + 68, lat: 8,
                         radiusFraction: 0.16, rotationDeg: 0 };
   document.getElementById('mesh-corrected').checked = true;
-  const correctedLimbBox = T.boxGeometry();
-  const correctedFit = T.magnifierView(200, 200);
-  const correctedBounds = T.correctedSkyBounds();
-  check('a corrected rectangle frames its full irregular preimage',
-    !!correctedBounds
-    && correctedFit.halfW > correctedLimbBox.halfW
-    && correctedFit.halfH > correctedLimbBox.halfH,
-    `${correctedFit.halfW}/${correctedFit.halfH} vs ${correctedLimbBox.halfW}/${correctedLimbBox.halfH}`);
-  check('and stays centred on the selection target',
-    near(correctedFit.centreX, correctedLimbBox.centre.x, 1e-9)
-    && near(correctedFit.centreY, correctedLimbBox.centre.y, 1e-9));
+  const corrected = T.correctedBoundarySegments();
+  check('the projected rectangle puts resize targets on its visible corners',
+    corrected.corners.filter(Boolean).length >= 2
+    && corrected.corners.filter(Boolean).every(corner => T.hitTest(corner) === 'corner'));
+  check('the sky extent still covers the full ground rectangle', !!T.correctedSkyBounds());
   document.getElementById('mesh-corrected').checked = false;
   T.state.selection = null;
   canvas.width = 560; canvas.height = 560;

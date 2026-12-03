@@ -9064,7 +9064,6 @@ MOUNT MARYLIN,玛丽莲山,1.13,40,30,Statio,待译名（Virtual Moon Atlas / na
 NANSEN APOLLO,南森-阿波罗,20.1000000000001,30.5000000000001,0.9,Statio,待译名（Virtual Moon Atlas / named）
 NEFED EV,NEFED EV,-81.0718898259237,135.772307795085,52.9355,Crater,待译名（Virtual Moon Atlas / named）
 NOETHER,NOETHER,66.3453101747429,245.8232736581,64.7991,Crater,待译名（Virtual Moon Atlas / named）
-RIMA SUNG MEI,RIMA SUNG MEI,24.5878074816862,11.2842256660858,3.87576,Other,待译名（Virtual Moon Atlas / named）
 RIMA YANGEL,RIMA YANGEL,16.6242292075146,4.79345507816144,30.3946,Other,待译名（Virtual Moon Atlas / named）
 SHARP APOLLO,夏普-阿波罗,-3.19999999999993,336.6,0.02,Statio,待译名（Virtual Moon Atlas / named）
 SHTERNBERG,SHTERNBERG,19.3773193505431,243.181402599522,74.3634,Crater,待译名（Virtual Moon Atlas / named）
@@ -10433,7 +10432,7 @@ UNKNOWN,UNKNOWN,5.230000,-125.510000,1.0000,Statio,标称直径 1.0 km（原表�
 Brill,Brill,-88.27000,-93.41000,17.00000,Crater,
 Burbidge,Burbidge,-86.35000,48.60000,21.00000,Crater,
 Floss,Floss,-84.28000,42.27000,9.00000,Crater,
-Dawa,Dawa,-85.45000,31.66000,0.65000,Crater,
+Dawa,达瓦坑,-85.45000,31.66000,0.65000,Crater,
 Jaci,Jaci,-85.42000,31.23000,1.80000,Crater,
 Masina,Masina,-85.42000,32.15000,1.40000,Crater,
 Mirzakhani,Mirzakhani,-17.47000,85.20000,5.00000,Crater,
@@ -10441,17 +10440,17 @@ Rubin,Rubin,-82.82000,77.65000,4.00000,Crater,
 Statio Shiv Shakti,Statio Shiv Shakti,-69.37340,32.31980,1.00000,Statio,
 Galimov,Galimov,-64.30000,-126.53000,33.00000,Crater,
 Lhamu,Lhamu,-85.92000,-1.62000,1.40000,Crater,
-Chien-Shiung Wu,Chien-Shiung Wu,-41.88000,-153.68000,0.70000,Crater,
-Levi-Montalcini,Levi-Montalcini,-40.79000,-154.32000,5.00000,Crater,
-Li Bing,Li Bing,-41.44000,-154.19000,0.40000,Crater,
-Li Shizhen,Li Shizhen,-41.69000,-154.08000,0.40000,Crater,
-Mons Song,Mons Song,-43.64000,-153.37000,114.00000,Mons,
-Perey,Perey,-42.46000,-153.69000,1.60000,Crater,
-Salam,Salam,-42.23000,-153.02000,6.00000,Crater,
-Statio Tianjiang,Statio Tianjiang,-41.63000,-153.98000,1.00000,Statio,
-Su Song,Su Song,-41.80000,-154.49000,0.70000,Crater,
-Xu Xiake,Xu Xiake,-40.90000,-153.76000,10.00000,Crater,
-Zhang Zhongjing,Zhang Zhongjing,-41.56000,-154.87000,1.50000,Crater,
+Chien-Shiung Wu,吴健雄坑,-41.88000,-153.68000,0.70000,Crater,
+Levi-Montalcini,莱维-蒙塔尔奇尼坑,-40.79000,-154.32000,5.00000,Crater,
+Li Bing,李冰坑,-41.44000,-154.19000,0.40000,Crater,
+Li Shizhen,李时珍坑,-41.69000,-154.08000,0.40000,Crater,
+Mons Song,嵩山,-43.64000,-153.37000,114.00000,Mons,
+Perey,佩雷坑,-42.46000,-153.69000,1.60000,Crater,
+Salam,萨拉姆坑,-42.23000,-153.02000,6.00000,Crater,
+Statio Tianjiang,天江基地,-41.63000,-153.98000,1.00000,Statio,
+Su Song,苏颂坑,-41.80000,-154.49000,0.70000,Crater,
+Xu Xiake,徐霞客坑,-40.90000,-153.76000,10.00000,Crater,
+Zhang Zhongjing,张仲景坑,-41.56000,-154.87000,1.50000,Crater,
 Nam Byeong-Cheol,Nam Byeong-Cheol,-14.66000,-123.41000,132.00000,Crater,
 Mons Malapert,Mons Malapert,-85.98000,-1.67000,67.00000,Mons,
 Mons Kocher,Mons Kocher,-85.46000,-118.06000,67.00000,Mons,

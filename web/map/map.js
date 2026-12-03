@@ -12,7 +12,7 @@
 const TILE = 256;
 //: Bumped with shadow/render changes so a browser does not keep yesterday's
 //: tile after a restart.
-const TILE_VERSION = '182';
+const TILE_VERSION = '183';
 const MIN_ZOOM = 0;
 //: Highest tile level the equirectangular map asks for.  The server can cut
 //: regional windows from the full-resolution DEM above the old z8 ceiling.
@@ -72,8 +72,7 @@ const LARGE_CRATER_KM = 100;
 //: Region names sit across their formation, like the full-disk page, instead of
 //: hanging off a marker.
 const REGION_LABEL_CLASSES = new Set(['basin', 'mare', 'lacus', 'sinus', 'palus']);
-//: The named tracts a reader expects to see at every density.  Maria lead;
-//: lakes, bays and marshes follow, but none of them is thinned by the slider.
+//: Named tracts get priority whenever the density is above zero.
 const MAJOR_REGION_CLASSES = new Set(['mare', 'lacus', 'sinus', 'palus']);
 
 const $ = (id) => document.getElementById(id);
@@ -181,8 +180,8 @@ const state = {
   //: Classes whose features are highlighted and painted above the rest.
   emphasis: new Set(),
   labels: true,
-  marksOn: true,
   outlines: true,
+  craterOnlyOutlines: false,
   textFollow: true,
   roundOutlines: true,
   linearOutlines: true,
@@ -223,6 +222,8 @@ const state = {
   dpr: 1,
   tiles: new Map(),
   overlayOn: false,
+  overlayContours: true,
+  overlayColors: true,
   overlayOffset: 0,
   overlayMin: -8,
   overlayMax: 10,
@@ -234,11 +235,7 @@ const state = {
   mapEphemerisChoices: {},
   overlayDragKind: null,
   overlayTiles: new Map(),
-  overlaySourceCanvas: null,
-  overlaySourcePixels: null,
-  overlaySourceKey: '',
-  overlaySourceReadyKey: '',
-  overlaySourceLoadingKey: '',
+  overlayTexture: {},
   loading: 0,
   features: [],
   featureTotal: 0,
@@ -260,17 +257,12 @@ const state = {
   lightingKey: '',
   marks: { terminator: true, poles: true, subsolar: true, libration: true,
            equator: true, graticule: true },
+  graticuleSpacing: 0,
   globe: { lon: 0, lat: 0, zoom: 1 },
   earthPanX: 0,
   earthPanY: 0,
-  sourceCanvas: null,
-  sourcePixels: null,
-  sourceKey: '',
-  sourceReadyKey: '',
-  sourceLoadingKey: '',
-  sourceBounds: null,
+  baseTexture: {},
   projectedBase: null,
-  sourceZoom: 0,
   photos: [],
   photoOrder: [],
   photoFilters: { dateStart: '', dateEnd: '', ageMin: null, ageMax: null,
@@ -1925,6 +1917,8 @@ async function addPhotoFiles(files) {
 }
 
 function setRightTab(panel) {
+  const fold = $('map-window-info-fold');
+  if (fold.getAttribute('aria-expanded') === 'false') setMapDisclosure(fold, true);
   const photos = panel === 'photos';
   const settings = panel === 'settings';
   for (const [id, active] of [['tab-selection', !photos && !settings],
@@ -2815,7 +2809,7 @@ function render() {
   drawManualMarks();
   drawMapMeasure();
   drawScaleBar();
-  if (state.overlayOn) scheduleOverlayRange();
+  if (overlayVisible()) scheduleOverlayRange();
   const zoomLabel = $('zoom-label');
   if (zoomLabel) {
     // Magnification relative to the z0 tile grid: each zoom step doubles the
@@ -2863,29 +2857,13 @@ function tileQuery() {
 function clearBaseCaches() {
   state.tiles.clear();
   state.overlayTiles.clear();
-  clearOverlaySource();
-  state.sourceCanvas = null;
-  state.sourcePixels = null;
-  state.sourceKey = '';
-  state.sourceReadyKey = '';
-  state.sourceLoadingKey = '';
+  clearProjectionSource();
 }
 
 function clearProjectionSource() {
-  clearOverlaySource();
-  state.sourceCanvas = null;
-  state.sourcePixels = null;
-  state.sourceKey = '';
-  state.sourceReadyKey = '';
-  state.sourceLoadingKey = '';
-}
-
-function clearOverlaySource() {
-  state.overlaySourceCanvas = null;
-  state.overlaySourcePixels = null;
-  state.overlaySourceKey = '';
-  state.overlaySourceReadyKey = '';
-  state.overlaySourceLoadingKey = '';
+  state.baseTexture = {};
+  state.overlayTexture = {};
+  state.projectedBase = null;
 }
 
 function tileCacheKey(z, x, y) {
@@ -3032,7 +3010,8 @@ function overlayTrackFraction(event, kind = 'min') {
 }
 
 function overlayViewBounds() {
-  if (isGlobeLike()) return null;
+  if (state.projection === 'globe') return globeFeatureBounds();
+  if (state.projection === 'earth') return null;
   const world = worldSize();
   const pxPerDeg = (world.w / 360) * state.scale;
   const span = pxPerDeg > 0 ? state.width / pxPerDeg : 360;
@@ -3053,6 +3032,8 @@ function overlayViewBounds() {
 async function autoFitOverlay(kind) {
   const bounds = overlayViewBounds();
   if (!bounds) return;
+  const boundsKey = JSON.stringify(bounds);
+  const request = ++overlayRangeRequest;
   const query = new URLSearchParams({
     west: String(bounds.west), east: String(bounds.east),
     south: String(bounds.south), north: String(bounds.north),
@@ -3061,9 +3042,12 @@ async function autoFitOverlay(kind) {
     const response = await fetch('/api/map/elevation-range?' + query.toString());
     const payload = await response.json();
     if (!response.ok || payload.error) throw new Error(payload.error || response.statusText);
+    if (request !== overlayRangeRequest || !state.overlayOn
+        || JSON.stringify(overlayViewBounds()) !== boundsKey) return;
     const minimum = Math.round(Number(payload.minimum_km) * 2) / 2;
     const maximum = Math.round(Number(payload.maximum_km) * 2) / 2;
     if (!Number.isFinite(minimum) || !Number.isFinite(maximum)) return;
+    const previous = overlayValues();
     if (kind === 'min' || kind === 'both') {
       state.overlayMin = Math.min(minimum, maximum - 0.5);
     }
@@ -3077,10 +3061,12 @@ async function autoFitOverlay(kind) {
       lock.setAttribute('aria-pressed', 'false');
       lock.textContent = '锁定当前高度';
     }
-    state.overlayRangeKey = JSON.stringify(overlayViewBounds());
-    overlayValues();
-    refreshOverlayColorbar();
-    overlayTilesChanged();
+    state.overlayRangeKey = boundsKey;
+    const next = overlayValues();
+    if (previous.min !== next.min || previous.max !== next.max) {
+      refreshOverlayColorbar();
+      overlayTilesChanged();
+    }
   } catch (error) {
     // A missing range leaves the reader's current bounds alone.
   }
@@ -3093,8 +3079,10 @@ function overlayPointerMove(event) {
   if (event.preventDefault) event.preventDefault();
 }
 
+let overlayRangeRequest = 0;
+
 function scheduleOverlayRange() {
-  if (!state.overlayOn || state.overlayRangeManual) return;
+  if (!overlayVisible() || state.overlayRangeManual) return;
   const bounds = overlayViewBounds();
   if (!bounds) return;
   const key = JSON.stringify(bounds);
@@ -3103,40 +3091,49 @@ function scheduleOverlayRange() {
   if (state.overlayRangeTimer) clearTimeout(state.overlayRangeTimer);
   state.overlayRangeTimer = setTimeout(() => {
     state.overlayRangeTimer = null;
-    if (!state.overlayOn || state.overlayRangeManual) return;
+    if (!overlayVisible() || state.overlayRangeManual) return;
     autoFitOverlay('both');
   }, 260);
 }
 
+function overlayVisible() {
+  return state.overlayOn && state.projection !== 'earth'
+    && (state.overlayColors || state.overlayContours);
+}
+
 function updateOverlayAvailability() {
-  const disabled = state.projection === 'globe' || state.projection === 'earth';
-  const toggle = $('overlay-toggle');
-  const panel = $('overlay-panel');
-  if (panel) panel.dataset.disabled = String(disabled);
-  if (toggle) {
-    toggle.disabled = disabled;
-    toggle.title = disabled ? '球面模式不支持叠加层' : '在底图上叠加高程上色与等高线';
-    if (disabled) toggle.checked = false;
+  const available = state.projection !== 'earth';
+  for (const [id, pressed] of [
+    ['overlay-toggle', state.overlayOn],
+    ['overlay-contours', state.overlayOn && state.overlayContours],
+    ['overlay-colors', state.overlayOn && state.overlayColors],
+  ]) {
+    const button = $(id);
+    button.disabled = !available;
+    button.setAttribute('aria-pressed', String(available && pressed));
   }
-  if (disabled) {
-    state.overlayOn = false;
-    if ($('overlay-options')) $('overlay-options').hidden = true;
-  } else if ($('overlay-options')) {
-    $('overlay-options').hidden = !state.overlayOn;
-  }
+  const fold = $('map-window-overlay-fold');
+  if (!available) setMapDisclosure(fold, false);
+  fold.disabled = !available;
 }
 
 function overlayTilesChanged() {
   state.overlayTiles.clear();
-  clearProjectionSource();
-  clearOverlaySource();
-  if (state.overlayOn) {
-    if (overlayTimer) clearTimeout(overlayTimer);
-    overlayTimer = setTimeout(() => {
-      overlayTimer = null;
-      if (state.overlayOn) render();
-    }, 120);
-  }
+  state.overlayTexture = {};
+  if (overlayTimer) clearTimeout(overlayTimer);
+  overlayTimer = setTimeout(() => {
+    overlayTimer = null;
+    render();
+  }, 120);
+}
+
+function overlayIntervalMeters() {
+  const input = $('overlay-interval').value;
+  if (input !== '') return clamp(Number(input), 10, 1000);
+  const circumferencePixels = isGlobeLike() ? 2 * Math.PI * globeRadius() : worldSize().w * state.scale;
+  // Each doubling of the view's magnification reduces the interval by 100 m.
+  const zoomSteps = clamp(Math.floor(Math.log2(circumferencePixels / state.width)), 0, 4);
+  return 100 * (5 - zoomSteps);
 }
 
 function overlayQuery() {
@@ -3149,17 +3146,16 @@ function overlayQuery() {
   const bounds = overlayValues();
   params.set('min', String(bounds.min));
   params.set('max', String(bounds.max));
-  params.set('interval_km', String(Math.max(0.01, Math.min(1,
-    (valueOr('overlay-interval', 100) || 100) / 1000))));
+  params.set('interval_km', String(overlayIntervalMeters() / 1000));
   params.set('alpha', String(Math.round(Math.max(0, Math.min(1,
-    valueOr('overlay-alpha', 0.44))) * 255)));
+    (state.overlayColors ? valueOr('overlay-alpha', 0.44) : 0))) * 255)));
   params.set('scale', ($('overlay-scale') && $('overlay-scale').value) || 'linear');
   params.set('palette', ($('overlay-palette') && $('overlay-palette').value) || 'jet');
   params.set('line_color', ($('overlay-line-color') && $('overlay-line-color').value) || '#000000');
   params.set('line_width', String(Math.max(0.1, Math.min(5,
     valueOr('overlay-line-width', 1)))));
   params.set('line_alpha', String(Math.round(Math.max(0, Math.min(1,
-    valueOr('overlay-line-alpha', 0.86))) * 255)));
+    (state.overlayContours ? valueOr('overlay-line-alpha', 0.86) : 0))) * 255)));
   params.set('offset', String(Number(state.overlayOffset) || 0));
   if (state.overlayReverse) params.set('reverse', '1');
   params.set('contour_scale', String(valueOr('overlay-contour-scale', 0)));
@@ -3217,12 +3213,18 @@ function drawOverlayTiles() {
   ctx.imageSmoothingEnabled = false;
   for (let y = y0; y <= y1; y += 1) {
     const screenY = (y * TILE - cam.y) * state.scale + state.height / 2;
+    const yStart = Math.round(screenY);
+    const height = Math.round(screenY + size) - yStart;
     for (let sx = x0; sx <= x1; sx += 1) {
       const x = ((sx % world.cols) + world.cols) % world.cols;
       const entry = overlayTileEntry(state.zoom, x, y);
       if (!entry.ready) continue;
       const screenX = (sx * TILE - cam.x) * state.scale + state.width / 2;
-      ctx.drawImage(entry.image, screenX, screenY, size + 1, size + 1);
+      // Adjacent translucent tiles share a pixel boundary. An extra pixel
+      // of bleed would blend the overlay twice and make the boundary visible.
+      const xStart = Math.round(screenX);
+      const width = Math.round(screenX + size) - xStart;
+      ctx.drawImage(entry.image, xStart, yStart, width, height);
     }
   }
   ctx.restore();
@@ -3293,7 +3295,7 @@ function drawTiles() {
       }
     }
   }
-  if (state.overlayOn) drawOverlayTiles();
+  if (overlayVisible()) drawOverlayTiles();
   ctx.restore();
 }
 
@@ -3459,23 +3461,17 @@ function drawLightingOverlay() {
   const marks = state.marks;
   // Geometric marks first: they are geometry, not lighting, so they stay when
   // the shaded tiles are switched off.
-  if (state.marksOn) {
-    // The graticule draws a parallel at 0° as part of its grid; when the
-    // equator is also switched on it is a *different* mark and must sit above
-    // that grid, so this is drawn unconditionally here (drawLightingOverlay
-    // runs after drawGraticule).
-    if (marks.equator) {
-      drawParallel(0, 'rgba(150, 200, 255, .55)');
-    }
-    if (marks.poles) {
-      drawLightPoint(0, 90, '#9ecbff', 'N');
-      drawLightPoint(0, -90, '#9ecbff', 'S');
-    }
+  // When selected, the equator is drawn above the graticule's 0° parallel.
+  if (marks.equator) {
+    drawParallel(0, 'rgba(150, 200, 255, .55)');
+  }
+  if (marks.poles) {
+    drawLightPoint(0, 90, '#9ecbff', 'N');
+    drawLightPoint(0, -90, '#9ecbff', 'S');
   }
   if (!light) return;
   const subsolar = light.subsolar;
 
-  if (!state.marksOn) return;
   if (marks.terminator) {
     const curve = terminatorPoints(subsolar);
     ctx.save();
@@ -3578,7 +3574,7 @@ function projectionSourceWindow() {
   // centre, then keep the resulting interval unwrapped.  The old code never
   // assigned west/east at all, so the test below always fell back to the whole
   // world and every globe magnification stayed on a z4 texture.
-  const centre = state.globe.lon;
+  const centre = isGlobeLike() ? state.globe.lon : state.centerLon;
   let low = Infinity;
   let high = -Infinity;
   for (let row = 0; row <= 6; row += 1) {
@@ -3602,8 +3598,9 @@ function projectionSourceWindow() {
   const latPad = Math.max(0.3, (north - south) * 0.08);
   const west = centre + low - lonPad;
   const east = centre + high + lonPad;
-  south = Math.max(-85, south - latPad);
-  north = Math.min(85, north + latPad);
+  const limit = isGlobeLike() ? 90 : 85;
+  south = Math.max(-limit, south - latPad);
+  north = Math.min(limit, north + latPad);
 
   let z = Math.min(MAX_TILE_ZOOM, Math.max(5, Math.round(zoomLevel)));
   while (z >= 5) {
@@ -3633,149 +3630,88 @@ function projectionSourceWindow() {
   return null;
 }
 
-function ensureProjectionSource() {
-  const window = projectionSourceWindow();
-  const sourceZoom = window ? window.z : 4;
-  const x0 = window ? window.x0 : 0;
-  const y0 = window ? window.y0 : 0;
-  const cols = window ? window.x1 - window.x0 + 1 : 2 ** (sourceZoom + 1);
-  const rows = window ? window.y1 - window.y0 + 1 : 2 ** sourceZoom;
-  const globalCols = 2 ** (sourceZoom + 1);
-  const key = [
-    tileQuery(), tileToneKey(), state.projection, sourceZoom,
-    window ? `${window.x0},${window.y0},${window.x1},${window.y1}` : 'world',
-  ].join('|');
-  if (state.sourceCanvas && state.sourceReadyKey === key) return;
-  if (state.sourceLoadingKey === key) return;
-  state.sourceLoadingKey = key;
-  state.sourceKey = key;
-  // Keep the previous texture on screen until the new one is assembled.  The
-  // old code dropped it the instant the camera moved, so every pan in Mercator
-  // flashed the stage to black while the window was fetched again.
-  state.sourceZoom = sourceZoom;
+function projectionTextureGrid() {
+  const bounds = projectionSourceWindow();
+  // At whole-globe scale match the visible equator's sampling density.
+  // A small disc can use tens of tiles instead of loading two full z4 atlases.
+  const worldZoom = state.projection === 'globe'
+    ? clamp(Math.ceil(Math.log2(Math.max(1, Math.PI * globeRadius() / TILE))), 0, 4)
+    : 4;
+  const z = bounds ? bounds.z : worldZoom;
+  const cols = 2 ** (z + 1);
+  const rows = 2 ** z;
+  const { x0, y0, x1, y1 } = bounds || { x0: 0, y0: 0, x1: cols - 1, y1: rows - 1 };
+  return { z, cols, x0, x1, y0, y1, bounds, key: [z, x0, x1, y0, y1].join('/') };
+}
+
+/** Assemble matching base and transparent overlay textures on the same tile grid. */
+function ensureProjectionTexture(slot, grid, layer, query) {
+  const texture = state[slot];
+  const key = grid.key + query;
+  if (texture.readyKey === key) {
+    texture.pending = null;
+    return;
+  }
+  if (texture.pending?.key === key) return;
+  const request = { key };
+  texture.pending = request;
+  const current = () => state[slot] === texture && texture.pending === request;
   const canvas = document.createElement('canvas');
-  canvas.width = cols * TILE;
-  canvas.height = rows * TILE;
+  canvas.width = (grid.x1 - grid.x0 + 1) * TILE;
+  canvas.height = (grid.y1 - grid.y0 + 1) * TILE;
   const source = canvas.getContext('2d');
-  source.fillStyle = '#05070b';
-  source.fillRect(0, 0, canvas.width, canvas.height);
-  const query = tileQuery();
-  let done = 0;
-  const total = cols * rows;
+  if (layer === 'tile') {
+    source.fillStyle = '#05070b';
+    source.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  let remaining = (grid.x1 - grid.x0 + 1) * (grid.y1 - grid.y0 + 1);
   const finish = () => {
-    done += 1;
-    if (done < total) return;
-    if (state.sourceKey !== key) return;
-    state.sourceLoadingKey = null;
-    state.sourceCanvas = canvas;
-    state.sourceReadyKey = key;
-    state.sourceBounds = window ? {
-      west: window.west, east: window.east,
-      north: window.north, south: window.south,
-    } : null;
-    try {
-      state.sourcePixels = source.getImageData(0, 0, canvas.width, canvas.height);
-    } catch (error) {
-      state.sourcePixels = null;
-    }
+    remaining -= 1;
+    if (remaining || !current()) return;
+    texture.pending = null;
+    texture.readyKey = key;
+    texture.gridKey = grid.key;
+    texture.bounds = grid.bounds;
+    texture.pixels = source.getImageData(0, 0, canvas.width, canvas.height);
     render();
   };
-  const tileUrl = (z, x, y) => `/api/map/tile/${z}/${x}/${y}.png${query}`;
-  for (let row = 0; row < rows; row += 1) {
-    for (let col = 0; col < cols; col += 1) {
-      // A window that crosses the dateline keeps unwrapped x indices so the
-      // columns stay in order; the tile itself still has the wrapped address.
-      const tileX = ((x0 + col) % globalCols + globalCols) % globalCols;
-      const baseUrl = tileUrl(sourceZoom, tileX, y0 + row);
+  for (let y = grid.y0; y <= grid.y1; y += 1) {
+    for (let x = grid.x0; x <= grid.x1; x += 1) {
+      const tileX = ((x % grid.cols) + grid.cols) % grid.cols;
+      const url = `/api/map/${layer}/${grid.z}/${tileX}/${y}.png${query}`;
       const image = new Image();
-      let attempts = 0;
+      let retried = false;
       image.onload = () => {
-        source.drawImage(image, col * TILE, row * TILE);
+        if (!current()) return;
+        // detail=2 overlay PNGs still occupy exactly one geographic tile.
+        source.drawImage(image, (x - grid.x0) * TILE, (y - grid.y0) * TILE, TILE, TILE);
         finish();
       };
       image.onerror = () => {
-        attempts += 1;
-        if (attempts <= 1) {
-          setTimeout(() => {
-            image.src = baseUrl + (baseUrl.includes('?') ? '&' : '?')
-              + 'retry=' + attempts;
-          }, 350);
-          return;
-        }
-        finish();
+        if (!current()) return;
+        if (retried) { finish(); return; }
+        retried = true;
+        setTimeout(() => { if (current()) image.src = url + '&retry=1'; }, 350);
       };
-      image.src = baseUrl;
+      image.src = url;
     }
   }
 }
 
-/** The overlay's own source, used only by the Mercator projector.
- *
- * Keeping it separate from the base source is what fixed the black Mercator
- * frame: an RGBA overlay drawn into the opaque base canvas was being sampled
- * as if it were ground colour.  Here its alpha is kept and blended per output
- * pixel in drawProjectedBase().
- */
-function ensureOverlaySource() {
-  if (!state.overlayOn || state.projection !== 'mercator') return;
-  const window = projectionSourceWindow();
-  const sourceZoom = window ? window.z : 4;
-  const x0 = window ? window.x0 : 0;
-  const y0 = window ? window.y0 : 0;
-  const cols = window ? window.x1 - window.x0 + 1 : 2 ** (sourceZoom + 1);
-  const rows = window ? window.y1 - window.y0 + 1 : 2 ** sourceZoom;
-  const globalCols = 2 ** (sourceZoom + 1);
-  const query = overlayQuery();
-  const key = [state.projection, sourceZoom,
-    window ? `${window.x0},${window.y0},${window.x1},${window.y1}` : 'world',
-    query].join('|');
-  if (state.overlaySourceCanvas && state.overlaySourceReadyKey === key) return;
-  if (state.overlaySourceLoadingKey === key) return;
-  state.overlaySourceLoadingKey = key;
-  state.overlaySourceKey = key;
-  const canvas = document.createElement('canvas');
-  canvas.width = cols * TILE;
-  canvas.height = rows * TILE;
-  const source = canvas.getContext('2d');
-  let done = 0;
-  const total = cols * rows;
-  const finish = () => {
-    done += 1;
-    if (done < total) return;
-    if (state.overlaySourceKey !== key) return;
-    state.overlaySourceLoadingKey = null;
-    state.overlaySourceCanvas = canvas;
-    state.overlaySourceReadyKey = key;
-    try {
-      state.overlaySourcePixels = source.getImageData(0, 0, canvas.width, canvas.height);
-    } catch (error) {
-      state.overlaySourcePixels = null;
+/** The transparent overlay is composited over the brightness-adjusted base. */
+function projectedPixel(out, dst, base, src, gain, overlay) {
+  const alpha = overlay ? overlay[src + 3] / 255 : 0;
+  if (alpha) {
+    for (let channel = 0; channel < 3; channel += 1) {
+      const lit = Math.min(255, base[src + channel] * gain);
+      out[dst + channel] = lit * (1 - alpha) + overlay[src + channel] * alpha;
     }
-    render();
-  };
-  for (let row = 0; row < rows; row += 1) {
-    for (let col = 0; col < cols; col += 1) {
-      const tileX = ((x0 + col) % globalCols + globalCols) % globalCols;
-      const image = new Image();
-      let attempts = 0;
-      image.onload = () => {
-        source.drawImage(image, col * TILE, row * TILE);
-        finish();
-      };
-      image.onerror = () => {
-        attempts += 1;
-        if (attempts <= 1) {
-          setTimeout(() => {
-            image.src = `/api/map/overlay/${sourceZoom}/${tileX}/${y0 + row}.png?${query}`
-              + '&retry=' + attempts;
-          }, 350);
-          return;
-        }
-        finish();
-      };
-      image.src = `/api/map/overlay/${sourceZoom}/${tileX}/${y0 + row}.png?${query}`;
-    }
+  } else {
+    out[dst] = base[src] * gain;
+    out[dst + 1] = base[src + 1] * gain;
+    out[dst + 2] = base[src + 2] * gain;
   }
+  out[dst + 3] = 255;
 }
 
 /** Paint the globe's orthographic disc into an ImageData buffer.
@@ -3786,7 +3722,7 @@ function ensureOverlaySource() {
  * transparent; the canvas background already shows there.
  */
 function paintGlobeBase(out, width, height, source, sourceWidth, sourceHeight,
-  gain, bounds, resolution) {
+  gain, bounds, resolution, overlay = null) {
   // Globe: orthographic inverse projection, inlined.  The old loop called
   // screenToLonLat -- and therefore globeBasis -- for every one of ~1e6
   // output pixels.  That rebuilt three arrays and a dozen sin/cos values per
@@ -3863,7 +3799,7 @@ function paintGlobeBase(out, width, height, source, sourceWidth, sourceHeight,
       // circularly, so a window 170°..190° still maps 185° into the middle
       // instead of rejecting the whole far side.
       const u = bounds
-        ? ((((lon - bounds.west + 540) % 360) - 180) / uSpan)
+        ? ((lon - bounds.west + 720) % 360) / uSpan
         : (lon + 180) / 360;
       if (u < 0 || u > 1) continue;
       const z = vz > 1 ? 1 : vz < -1 ? -1 : vz;
@@ -3875,20 +3811,21 @@ function paintGlobeBase(out, width, height, source, sourceWidth, sourceHeight,
       if (sy > lastY) sy = lastY;
       const sourceOffset = (sy * sourceWidth + sx) * 4;
       const offset = row + x * 4;
-      // ImageData is a Uint8ClampedArray, so the assignment does the 0..255
-      // clamp that the old Math.min calls paid for on every channel.
-      out[offset] = source[sourceOffset] * gain;
-      out[offset + 1] = source[sourceOffset + 1] * gain;
-      out[offset + 2] = source[sourceOffset + 2] * gain;
-      out[offset + 3] = 255;
+      projectedPixel(out, offset, source, sourceOffset, gain, overlay);
     }
   }
 }
 
 function drawProjectedBase() {
-  ensureProjectionSource();
-  if (state.overlayOn && state.projection === 'mercator') ensureOverlaySource();
-  if (!state.sourceCanvas || !state.sourcePixels) return;
+  const grid = projectionTextureGrid();
+  ensureProjectionTexture('baseTexture', grid, 'tile', tileQuery());
+  const visible = overlayVisible();
+  if (visible) ensureProjectionTexture('overlayTexture', grid, 'overlay', '?' + overlayQuery());
+  const base = state.baseTexture;
+  if (!base.pixels) return;
+  // The two requests can finish in either order during a pan or zoom.
+  const overlay = visible && state.overlayTexture.gridKey === base.gridKey
+    ? state.overlayTexture : null;
   // A full-resolution globe repaint costs tens of milliseconds and most of a
   // 120 Hz frame.  While the camera moves, paint a smaller buffer and let
   // drawImage stretch it; the base is sharp again as soon as the pointer (or
@@ -3904,28 +3841,22 @@ function drawProjectedBase() {
     state.projection, state.centerLon, state.centerLat, state.mercY,
     state.globe.lon, state.globe.lat, state.globe.zoom,
     state.earthPanX, state.earthPanY,
-    width, height, resolution, state.scale, state.sourceReadyKey,
+    width, height, resolution, state.scale, base.readyKey,
     state.brightness,
-    state.overlayOn ? state.overlaySourceReadyKey : '',
+    overlay ? overlay.readyKey : '',
   ].join('|');
   if (state.projectedBase && state.projectedBase.key === cacheKey) {
     ctx.drawImage(state.projectedBase.canvas, 0, 0, state.width, state.height);
     drawGlobeOutline();
     return;
   }
-  const source = state.sourcePixels.data;
-  const sourceWidth = state.sourcePixels.width;
-  const sourceHeight = state.sourcePixels.height;
-  const overlay = state.overlayOn && state.projection === 'mercator'
-    ? state.overlaySourcePixels : null;
-  const overlayWidth = overlay ? overlay.width : 0;
-  const overlayHeight = overlay ? overlay.height : 0;
-  const overlayData = overlay ? overlay.data : null;
+  const { data: source, width: sourceWidth, height: sourceHeight } = base.pixels;
+  const overlayData = overlay ? overlay.pixels.data : null;
   const image = ctx.createImageData(width, height);
   const out = image.data;
   const background = [5, 7, 11, 255];
   const gain = Math.max(0.2, Math.min(3, Number(state.brightness) || 1));
-  const bounds = state.sourceBounds;
+  const bounds = base.bounds;
   if (state.projection === 'mercator') {
     // Mercator is separable: longitude depends only on x and the log-tangent
     // latitude only on y.  Precomputing both columns avoids a full inverse
@@ -3939,8 +3870,7 @@ function drawProjectedBase() {
     for (let x = 0; x < width; x += 1) {
       const lon = wrapLon(state.centerLon + (x + 0.5 - width / 2) / pxPerDeg);
       const u = bounds
-        ? ((((lon - bounds.west + 540) % 360) - 180)
-          / Math.max(1e-9, bounds.east - bounds.west))
+        ? ((lon - bounds.west + 720) % 360) / Math.max(1e-9, bounds.east - bounds.west)
         : (lon + 180) / 360;
       if (u >= 0 && u <= 1) {
         uValid[x] = 1;
@@ -3967,28 +3897,14 @@ function drawProjectedBase() {
           out[offset + 2] = background[2];
         } else {
           const sourceOffset = (sy * sourceWidth + sx[x]) * 4;
-          let red = source[sourceOffset];
-          let green = source[sourceOffset + 1];
-          let blue = source[sourceOffset + 2];
-          if (overlayData && sy < overlayHeight && sx[x] < overlayWidth) {
-            const overlayOffset = (sy * overlayWidth + sx[x]) * 4;
-            const alpha = overlayData[overlayOffset + 3] / 255;
-            if (alpha > 0.001) {
-              red = red * (1 - alpha) + overlayData[overlayOffset] * alpha;
-              green = green * (1 - alpha) + overlayData[overlayOffset + 1] * alpha;
-              blue = blue * (1 - alpha) + overlayData[overlayOffset + 2] * alpha;
-            }
-          }
-          out[offset] = Math.min(255, red * gain);
-          out[offset + 1] = Math.min(255, green * gain);
-          out[offset + 2] = Math.min(255, blue * gain);
+          projectedPixel(out, offset, source, sourceOffset, gain, overlayData);
         }
         out[offset + 3] = 255;
       }
     }
   } else {
     paintGlobeBase(out, width, height, source, sourceWidth, sourceHeight,
-      gain, bounds, resolution);
+      gain, bounds, resolution, overlayData);
   }
   const off = document.createElement('canvas');
   off.width = width;
@@ -4015,7 +3931,10 @@ function drawGlobeOutline() {
   ctx.restore();
 }
 
+const GRATICULE_SPACINGS = [0, 60, 45, 30, 15, 10, 5, 1];
+
 function graticuleStep() {
+  if (state.graticuleSpacing) return state.graticuleSpacing;
   // Deliberately much coarser than the old 30°/10°/5° ladder: the grid is an
   // orientation aid, not a second set of landform labels, and it was reading
   // as one.  The globe uses its own magnification, not the 2D tile zoom.
@@ -4028,17 +3947,13 @@ function graticuleStep() {
 
 /** The parallels worth drawing at a given step, symmetric about the equator. */
 function graticuleParallels(step) {
-  if (step >= 60) return [-60, 0, 60];
-  if (step >= 30) return [-60, -30, 0, 30, 60];
-  if (step >= 15) {
-    return Array.from({ length: 11 }, (_, index) => -75 + index * 15);
-  }
-  return Array.from({ length: 17 }, (_, index) => -80 + index * 10);
+  const count = Math.ceil(90 / step) - 1;
+  return Array.from({ length: count * 2 + 1 }, (_, index) => (index - count) * step);
 }
 
 /** Graticule labels: edge ticks on the flat maps, beside the lines on the globe. */
 function drawGraticule() {
-  if (!state.marksOn || !state.marks.graticule) return;
+  if (!state.marks.graticule) return;
   const step = graticuleStep();
   const globe = isGlobeLike();
   const font = '9px "PingFang SC", system-ui, sans-serif';
@@ -4198,6 +4113,8 @@ function densityGateSet() {
 }
 
 function densityPasses(feature) {
+  if (Number(state.density[feature.class] ?? 1) <= 0) return false;
+  if (state.emphasis.has(feature.class)) return true;
   if (labelTier(feature) === 0) return true;
   if (feature.priority) return true;
   if (MAJOR_REGION_CLASSES.has(feature.class)) return true;
@@ -4407,7 +4324,8 @@ function visibleOutlineAnchor(feature, margin) {
   const outline = feature && feature.outline;
   // The painted shape wins over the typesetting trace: a mountain's old
   // centreline can be off-screen while its ring crosses the view.
-  const points = outline && (outline.ring || outline.path);
+  const points = outline
+    && (outline.paths ? outline.paths.flat() : (outline.ring || outline.path));
   if (!points || points.length < 2) return null;
   const step = Math.max(1, Math.floor(points.length / 96));
   const middleX = state.width / 2;
@@ -4541,6 +4459,8 @@ function resetLabelSettings() {
   state.outlineStyle = 'solid';
   state.avoidOverlap = true;
   state.outlines = true;
+  state.craterOnlyOutlines = false;
+  $('crater-only-outlines').setAttribute('aria-pressed', 'false');
   state.textFollow = true;
   state.roundOutlines = true;
   state.linearOutlines = true;
@@ -4615,10 +4535,8 @@ function drawFeatures() {
     if (!classes.has(feature.class)) continue;
     if (!state.satellites && satelliteLetter(feature)) continue;
     const tier = labelTier(feature);
-    // Tier 0 is an overlay list and an emphasized class is an explicit "show
-    // me this family": neither is thinned by the density slider.
     const emphasized = state.emphasis.has(feature.class);
-    if (tier !== 0 && !emphasized && !densityPasses(feature)) continue;
+    if (!densityPasses(feature)) continue;
     const pixels = featurePixels(feature);
     const centreVisible = insideScreen(pixels.screen, 0);
     const anchor = centreVisible ? null : visibleOutlineAnchor(feature, 30);
@@ -4778,20 +4696,27 @@ function featureRimSegments(feature) {
   return segments.length ? { segments, closed: segments.length === 1 } : null;
 }
 
-/** Project one catalogue path (or ring) into screen-space segments.
+/** Project a catalogue outline or caption path into screen-space segments.
  *
- *  ``useRing`` asks for the painted outline.  A mountain chain carries both a
- *  closed IAU ring (what it looks like) and an interior centreline (what its
- *  name follows); without the flag the path wins, so typesetting keeps using
- *  the trace while the painter gets the ring.
+ *  For drawing, use the source line parts or the closed IAU ring. Caption
+ *  placement can use a continuous path such as a mountain's interior centreline.
  */
-function projectOutlineSegments(outline, useRing = false) {
+function projectOutlineSegments(outline, forDrawing = false) {
+  if (forDrawing && outline.paths && outline.paths.length) {
+    const segments = outline.paths.flatMap((path) => projectPathSegments(path, false));
+    return segments.length ? segments : null;
+  }
   const hasRing = !!(outline.ring && outline.ring.length >= 2);
   const hasPath = !!(outline.path && outline.path.length >= 2);
-  const points = useRing && hasRing ? outline.ring : (outline.path || outline.ring);
-  if (!points || points.length < 2) return null;
+  const points = forDrawing && hasRing ? outline.ring : (outline.path || outline.ring);
+  const closed = hasRing && (forDrawing || !hasPath);
+  const segments = projectPathSegments(points, closed);
+  return segments.length ? segments : null;
+}
+
+function projectPathSegments(points, closed) {
+  if (!points || points.length < 2) return [];
   const globe = isGlobeLike();
-  const closed = useRing ? hasRing : (hasRing && !hasPath);
   const segments = [];
   let current = [];
   let previous = null;
@@ -4824,12 +4749,13 @@ function projectOutlineSegments(outline, useRing = false) {
       segments[0].push(first);
     }
   }
-  return segments.length ? segments : null;
+  return segments;
 }
 
 /** Paint the feature's outline; true when something was actually stroked. */
 function drawFeatureOutline(item) {
   const { feature } = item;
+  if (state.craterOnlyOutlines && feature.class !== 'crater') return false;
   const outline = feature.outline;
   // 月海使用圆形轮廓: only a mare goes back to the old diameter circle.  It
   // needs no catalogue entry, so the mode still works without the download.
@@ -4855,7 +4781,7 @@ function drawFeatureOutline(item) {
   // ring is painted from that ring, so it is an area outline too.
   const ringShaped = !!(outline.ring && outline.ring.length >= 2);
   if (!state.linearOutlines && !ringShaped
-      && (outline.kind === 'line' || outline.kind === 'centerline')) {
+      && (outline.paths || outline.kind === 'line' || outline.kind === 'centerline')) {
     return false;
   }
   // 显示山脉/山脊轮廓 is a veto on top of the linear switch: turning it off
@@ -4874,9 +4800,7 @@ function drawFeatureOutline(item) {
     if (!rim) return false;
     segments = rim.segments;
   } else {
-    // Paint the closed ring when the catalogue has one.  The centreline stays
-    // in ``path`` for the caption; drawing it as the outline turned an entire
-    // mountain ring into one straight-ish stroke.
+    // Draw source line parts or the closed ring, when available.
     segments = projectOutlineSegments(outline, true);
     if (!segments) return false;
   }
@@ -5259,7 +5183,16 @@ function drawFeatureMarker(item) {
     return;
   }
   ctx.beginPath();
-  ctx.arc(screen.x, screen.y, item.marker * (highlight ? 1.8 : 1), 0, Math.PI * 2);
+  const size = (highlight ? 1.8 : 1) * item.marker;
+  if (feature.class === 'mons' || feature.class === 'dorsum') {
+    const half = Math.max(3, size);
+    ctx.moveTo(screen.x, screen.y - half);
+    ctx.lineTo(screen.x + half, screen.y + half * 0.7);
+    ctx.lineTo(screen.x - half, screen.y + half * 0.7);
+    ctx.closePath();
+  } else {
+    ctx.arc(screen.x, screen.y, size, 0, Math.PI * 2);
+  }
   ctx.fillStyle = colour;
   ctx.globalAlpha = 1;
   ctx.shadowColor = highlight ? colour : 'transparent';
@@ -5586,7 +5519,7 @@ const measure = {
   timer: null,
   //: The chart's own box, in stage pixels.  The old fixed 248x96 panel is the
   //: default; the top strip moves it and the bottom-right grip resizes it.
-  chart: { left: 12, top: 12, width: 252, height: 112 },
+  chart: { left: null, top: 46, width: 252, height: 112 },
   chartDrag: null,
 };
 
@@ -5903,7 +5836,8 @@ function applyMeasureChartBox() {
   const chart = measure.chart;
   chart.width = clamp(chart.width, 180, Math.max(180, state.width - 8));
   chart.height = clamp(chart.height, 84, Math.max(84, state.height - 8));
-  chart.left = clamp(chart.left, 4, Math.max(4, state.width - chart.width - 4));
+  const left = chart.left ?? (state.width - chart.width) / 2;
+  chart.left = clamp(left, 4, Math.max(4, state.width - chart.width - 4));
   chart.top = clamp(chart.top, 4, Math.max(4, state.height - chart.height - 4));
   box.style.left = `${chart.left}px`;
   box.style.top = `${chart.top}px`;
@@ -6558,7 +6492,7 @@ function cycleClassState(key) {
   }
 }
 
-/** The class switches, in the top bar: the full-disk page's chips. */
+/** The class switches in the annotation panel. */
 function buildClassChips(payload) {
   const host = $('label-classes');
   if (!host) return;
@@ -6566,7 +6500,7 @@ function buildClassChips(payload) {
   for (const layer of payload.layers || []) {
     if (layer.type !== 'features') continue;
     if (!(layer.id in state.density)) {
-      state.density[layer.id] = Number($('label-density') && $('label-density').value) || 1;
+      state.density[layer.id] = Number($('label-density')?.value ?? 1);
     }
     const chip = document.createElement('label');
     chip.className = 'cls-chip';
@@ -7255,6 +7189,7 @@ function syncMarkChips() {
     const chip = input.closest('.mark-chip');
     if (chip) chip.dataset.on = String(input.checked);
   }
+  $('marks-all').textContent = Object.values(state.marks).every(Boolean) ? '全不选' : '全选';
 }
 
 /** Re-ask the light with a short delay: dragging a number is one request. */
@@ -7289,97 +7224,285 @@ function nudgeLighting(step) {
   applyLightingSoon(true);
 }
 
-/** Drag a column edge: the two panels are the reader's, not a fixed grid. */
-function splitterPanel(target) {
-  return target === 'right' ? $('map-right') : $('map-left');
-}
-
-/** Collapse or restore one side panel; 0 width is a hidden panel. */
-function setPanelCollapsed(target, hidden, width) {
-  const panel = splitterPanel(target);
-  const variable = target === 'right' ? '--right-w' : '--left-w';
-  const fallback = target === 'right' ? 286 : 250;
-  const root = document.documentElement;
-  if (panel) panel.dataset.collapsed = String(!!hidden);
-  root.style.setProperty(variable,
-    hidden ? '0px' : `${Math.round(width || fallback)}px`);
-  syncCollapseHandle(target);
-}
-
-/** Give a collapsed edge a chevron handle; restore it with click or Enter. */
-function syncCollapseHandle(target) {
-  const panel = splitterPanel(target);
-  const collapsed = !!(panel && panel.dataset.collapsed === 'true');
-  for (const splitter of document.querySelectorAll('.map-splitter')) {
-    if (splitter.dataset.target !== target) continue;
-    splitter.dataset.collapsed = String(collapsed);
-    splitter.title = collapsed
-      ? `点击显示${target === 'right' ? '右栏' : '左栏'}`
-      : `拖动调整${target === 'right' ? '右栏' : '左栏'}宽度`;
-    splitter.setAttribute('role', collapsed ? 'button' : 'separator');
-    splitter.setAttribute('tabindex', collapsed ? '0' : '-1');
+function setMapDisclosure(button, open) {
+  const panel = $(button.getAttribute('aria-controls'));
+  if (!open && document.activeElement && panel.contains(document.activeElement)) button.focus();
+  panel.hidden = !open;
+  button.setAttribute('aria-expanded', String(open));
+  if (button.dataset.windowLabel) {
+    const label = (open ? '折叠' : '展开') + button.dataset.windowLabel;
+    button.setAttribute('aria-label', label);
+    button.title = label;
   }
 }
 
-function wireSplitters() {
-  for (const splitter of document.querySelectorAll('.map-splitter')) {
-    splitter.addEventListener('pointerdown', (event) => {
-      const target = splitter.dataset.target === 'right' ? 'right' : 'left';
-      const variable = target === 'right' ? '--right-w' : '--left-w';
-      const panel = splitterPanel(target);
-      const root = document.documentElement;
-      const wasCollapsed = panel && panel.dataset.collapsed === 'true';
-      const fallback = target === 'right' ? 286 : 250;
-      const parsed = parseFloat(getComputedStyle(root).getPropertyValue(variable));
-      const startWidth = wasCollapsed ? fallback
-        : (Number.isFinite(parsed) ? parsed : fallback);
-      if (wasCollapsed && panel) {
-        // A click on the edge handle is enough to bring a hidden column back;
-        // requiring a 170-pixel drag from a five-pixel strip was the reason
-        // the collapsed panels looked unrecoverable.
-        panel.dataset.collapsed = 'false';
-        root.style.setProperty(variable, `${fallback}px`);
-        syncCollapseHandle(target);
-      }
-      const startX = event.clientX;
-      const limit = Math.max(200, window.innerWidth - 420);
-      splitter.classList.add('dragging');
-      try { splitter.setPointerCapture(event.pointerId); } catch (error) { /* noop */ }
-      const move = (moveEvent) => {
-        const delta = moveEvent.clientX - startX;
-        const raw = target === 'left' ? startWidth + delta : startWidth - delta;
-        if (raw < 90) {
-          // Dragging past the edge is how a side panel is put away.
-          if (panel) panel.dataset.collapsed = 'true';
-          root.style.setProperty(variable, '0px');
-          syncCollapseHandle(target);
-          return;
-        }
-        if (panel) panel.dataset.collapsed = 'false';
-        root.style.setProperty(variable,
-          `${Math.round(clamp(raw, 170, limit))}px`);
-        syncCollapseHandle(target);
+function wireMapDivider(shell, column, compact, showColumn) {
+  const {side, panel, divider} = column;
+  const direction = side === 'left' ? 1 : -1;
+  const minWidth = side === 'left' ? 172 : 205;
+  const widthProperty = `--map-${side}-width`;
+  let drag = null;
+  let suppressClick = false;
+  const resize = (width) => {
+    shell.style.setProperty(widthProperty, `${Math.round(clamp(width, minWidth, 400))}px`);
+    if (!window.ResizeObserver) resizeCanvas();
+  };
+
+  divider.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || drag) return;
+    suppressClick = false;
+    if (compact.matches) return;
+    drag = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      width: panel.hidden ? 0 : panel.getBoundingClientRect().width,
+      widthValue: shell.style.getPropertyValue(widthProperty),
+      open: !panel.hidden,
+      moved: false,
+    };
+    divider.setPointerCapture(event.pointerId);
+    divider.classList.add('map-resizing');
+  });
+  divider.addEventListener('pointermove', (event) => {
+    if (!drag || event.pointerId !== drag.pointerId || compact.matches) return;
+    const distance = direction * (event.clientX - drag.startX);
+    if (!drag.moved && Math.abs(distance) < 4) return;
+    drag.moved = true;
+    const width = drag.width + distance;
+    if (width < 90) {
+      shell.style.setProperty(widthProperty, drag.widthValue);
+      if (!panel.hidden) showColumn(column, false);
+    } else {
+      if (panel.hidden) showColumn(column, true);
+      resize(width);
+    }
+  });
+  const finish = (event) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    if (event.type !== 'pointerup' && drag.moved && !compact.matches) {
+      shell.style.setProperty(widthProperty, drag.widthValue);
+      showColumn(column, drag.open);
+    }
+    suppressClick = drag.moved;
+    drag = null;
+    divider.classList.remove('map-resizing');
+  };
+  divider.addEventListener('pointerup', finish);
+  divider.addEventListener('lostpointercapture', finish);
+  divider.addEventListener('click', (event) => {
+    if (suppressClick && event.detail) return;
+    showColumn(column, panel.hidden);
+  });
+  divider.addEventListener('keydown', (event) => {
+    if (compact.matches || panel.hidden || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    const distance = event.key === 'ArrowLeft' ? -16 : 16;
+    resize(panel.getBoundingClientRect().width + direction * distance);
+    event.preventDefault();
+    event.stopPropagation();
+  });
+}
+
+function wireMapWindows(shell, columns, showColumn) {
+  const layer = $('map-window-layer');
+  const items = Array.from(document.querySelectorAll('[data-map-window]'), (panel) => {
+    const column = columns.find(({side}) => side === panel.dataset.mapWindow);
+    const fold = $(panel.id + '-fold');
+    fold.dataset.windowLabel ||= panel.getAttribute('aria-label');
+    return {
+      panel, column, fold,
+      expanded: fold.getAttribute('aria-expanded') === 'true',
+    };
+  });
+  let gesture = null;
+  let topWindow = 0;
+
+  const place = (panel, x, y) => {
+    const maxX = Math.max(6, layer.clientWidth - panel.offsetWidth - 6);
+    const maxY = Math.max(6, layer.clientHeight - panel.offsetHeight - 6);
+    panel.style.left = `${Math.round(clamp(x, 6, maxX))}px`;
+    panel.style.top = `${Math.round(clamp(y, 6, maxY))}px`;
+  };
+  const fit = (panel) => {
+    if (panel.parentElement === layer && layer.clientWidth) {
+      place(panel, parseFloat(panel.style.left), parseFloat(panel.style.top));
+    }
+  };
+  const dock = (item, before) => {
+    const {panel, column} = item;
+    column.panel.insertBefore(panel, before && before.parentElement === column.panel ? before : null);
+    for (const property of ['left', 'top', 'width', 'z-index']) panel.style.removeProperty(property);
+  };
+
+  for (const [index, item] of items.entries()) {
+    const {panel, column, fold} = item;
+    $(panel.id + '-reset').addEventListener('click', (event) => {
+      if (gesture) return;
+      const next = items.slice(index + 1).find(({panel: sibling}) => sibling.parentElement === column.panel);
+      if (column.panel.hidden) showColumn(column, true);
+      dock(item, next?.panel);
+      setMapDisclosure(fold, fold.id === 'map-window-overlay-fold' ? state.overlayOn : item.expanded);
+      event.currentTarget?.focus({preventScroll: true});
+      panel.scrollIntoView({block: 'nearest'});
+    });
+    panel.addEventListener('pointerdown', () => {
+      if (panel.parentElement === layer) panel.style.zIndex = String(++topWindow);
+    }, {capture: true});
+    $(panel.id + '-head').addEventListener('pointerdown', (event) => {
+      if (gesture || event.button !== 0 || event.target.closest('button')) return;
+      const box = panel.getBoundingClientRect();
+      const origin = layer.getBoundingClientRect();
+      gesture = {
+        item, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+        left: box.left - origin.left, top: box.top - origin.top, width: box.width,
+        wasFloating: panel.parentElement === layer, next: panel.nextElementSibling,
+        moved: false, overDock: false,
       };
-      const up = () => {
-        splitter.classList.remove('dragging');
-        splitter.removeEventListener('pointermove', move);
-        splitter.removeEventListener('pointerup', up);
-        resizeCanvas();
-      };
-      splitter.addEventListener('pointermove', move);
-      splitter.addEventListener('pointerup', up);
-      splitter.addEventListener('keydown', (keyEvent) => {
-        if (keyEvent.key !== 'Enter' && keyEvent.key !== ' ') return;
-        if (panel && panel.dataset.collapsed === 'true') {
-          setPanelCollapsed(target, false, target === 'right' ? 286 : 250);
-          resizeCanvas();
-          keyEvent.preventDefault();
-        }
-      });
+      shell.setPointerCapture(event.pointerId);
       event.preventDefault();
     });
-    syncCollapseHandle(splitter.dataset.target === 'right' ? 'right' : 'left');
   }
+
+  shell.addEventListener('pointermove', (event) => {
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    const {item, startX, startY, left, top, width} = gesture;
+    const dx = event.clientX - startX;
+    const dy = event.clientY - startY;
+    const {panel, column} = item;
+    if (!gesture.moved) {
+      if (Math.hypot(dx, dy) < 5) return;
+      gesture.moved = true;
+      if (!gesture.wasFloating) {
+        layer.appendChild(panel);
+        panel.style.width = `${width}px`;
+      }
+      panel.style.zIndex = String(++topWindow);
+      panel.classList.add('map-window-moving');
+    }
+    const home = column.panel.getBoundingClientRect();
+    gesture.overDock = !column.panel.hidden && event.clientX >= home.left && event.clientX <= home.right
+      && event.clientY >= home.top && event.clientY <= home.bottom;
+    column.panel.classList.toggle('map-drop-target', gesture.overDock);
+    place(panel, left + dx, top + dy);
+  });
+  const finish = (event) => {
+    if (!gesture || event.pointerId !== gesture.pointerId) return;
+    const {item, moved, overDock, wasFloating, left, top, next} = gesture;
+    gesture = null;
+    if (!moved) return;
+    const {panel, column} = item;
+    column.panel.classList.remove('map-drop-target');
+    panel.classList.remove('map-window-moving');
+    if (event.type !== 'pointerup') {
+      if (wasFloating) place(panel, left, top);
+      else dock(item, next);
+    } else if (overDock) {
+      const before = Array.from(column.panel.children).find((sibling) => {
+        const bounds = sibling.getBoundingClientRect();
+        return event.clientY < bounds.top + bounds.height / 2;
+      });
+      dock(item, before);
+    }
+  };
+  shell.addEventListener('pointerup', finish);
+  shell.addEventListener('lostpointercapture', finish);
+  window.addEventListener('resize', () => items.forEach(({panel}) => fit(panel)));
+  if (window.ResizeObserver) {
+    const observer = new ResizeObserver((entries) => entries.forEach(({target}) => fit(target)));
+    for (const {panel} of items) observer.observe(panel);
+  }
+}
+
+function wireMapHeaderGrip() {
+  const grip = $('map-header-grip');
+  let drag = null;
+  let dragged = false;
+  const setOpen = (open) => {
+    if (open === (grip.getAttribute('aria-expanded') === 'true')) return;
+    setMapDisclosure(grip, open);
+    const label = open ? '收起顶栏' : '展开顶栏';
+    grip.setAttribute('aria-label', label);
+    grip.title = (open ? '向上' : '向下') + '拖动或点击' + label;
+    if (!window.ResizeObserver) resizeCanvas();
+  };
+  grip.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || drag) return;
+    dragged = false;
+    drag = { id: event.pointerId, y: event.clientY };
+    grip.setPointerCapture(event.pointerId);
+    grip.classList.add('map-resizing');
+  });
+  const finish = (event) => {
+    if (!drag || drag.id !== event.pointerId) return;
+    const distance = event.clientY - drag.y;
+    drag = null;
+    grip.classList.remove('map-resizing');
+    if (event.type !== 'pointerup' || Math.abs(distance) < 20) return;
+    dragged = true;
+    setOpen(distance > 0);
+  };
+  grip.addEventListener('pointerup', finish);
+  grip.addEventListener('pointercancel', finish);
+  grip.addEventListener('lostpointercapture', finish);
+  grip.addEventListener('click', (event) => {
+    if (dragged && event.detail) return;
+    setOpen(grip.getAttribute('aria-expanded') === 'false');
+  });
+}
+
+function wireMapWorkspace() {
+  wireMapHeaderGrip();
+  const shell = $('map-shell');
+  const compact = window.matchMedia('(max-width: 720px), (max-width: 950px) and (pointer: coarse)');
+  const annotation = $('map-label-options-toggle');
+  const columns = ['left', 'right'].map((side) => ({
+    side,
+    panel: $('map-' + side),
+    divider: $('map-' + side + '-divider'),
+    desktopOpen: true,
+  }));
+  let compactColumn = null;
+
+  const paintColumns = () => {
+    for (const column of columns) {
+      const {side, panel, divider} = column;
+      const label = panel.getAttribute('aria-label');
+      const open = compact.matches ? column === compactColumn : column.desktopOpen;
+      setMapDisclosure(divider, open);
+      shell.classList.toggle(`map-${side}-hidden`, !open);
+      divider.setAttribute('aria-label', (open ? '收起' : '展开') + label);
+      divider.title = open && !compact.matches ? `调整${label}宽度，拖到边缘收起` : (open ? '收起' : '展开') + label;
+    }
+    if (!window.ResizeObserver) resizeCanvas();
+  };
+  const showColumn = (column, open) => {
+    if (compact.matches) {
+      compactColumn = open ? column : null;
+      if (open) setMapDisclosure(annotation, false);
+    } else {
+      column.desktopOpen = open;
+    }
+    paintColumns();
+  };
+  for (const column of columns) wireMapDivider(shell, column, compact, showColumn);
+  compact.addEventListener('change', () => {
+    compactColumn = null;
+    paintColumns();
+  });
+  annotation.addEventListener('click', () => {
+    const open = annotation.getAttribute('aria-expanded') === 'false';
+    if (open && compact.matches) {
+      compactColumn = null;
+      paintColumns();
+    }
+    setMapDisclosure(annotation, open);
+  });
+  for (const button of document.querySelectorAll('[data-map-fold]')) {
+    button.addEventListener('click', () => {
+      if (!button.disabled) setMapDisclosure(button, button.getAttribute('aria-expanded') === 'false');
+    });
+  }
+  wireMapWindows(shell, columns, showColumn);
+  paintColumns();
 }
 
 /** The hemisphere letter beside the map's observer fields follows the sign. */
@@ -7472,43 +7595,6 @@ function wire() {
     updateFeatureCount();
   };
   $('labels-toggle').addEventListener('click', () => setLabels(!state.labels));
-  const setMarksOn = (on) => {
-    state.marksOn = !!on;
-    $('marks-toggle').setAttribute('aria-pressed', String(state.marksOn));
-    const panel = $('marks-toggle').closest('.geometry-panel');
-    if (panel) panel.dataset.on = String(state.marksOn);
-    render();
-  };
-  $('marks-toggle').addEventListener('click', () => setMarksOn(!state.marksOn));
-  $('marks-toggle').addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      setMarksOn(!state.marksOn);
-    }
-  });
-  setMarksOn(true);
-  if ($('moon-info-toggle')) {
-    const setMoonInfoOpen = (open) => {
-      const panel = $('moon-info');
-      if (panel) panel.dataset.collapsed = String(!open);
-      $('moon-info-toggle').setAttribute('aria-expanded', String(!!open));
-    };
-    const toggleMoonInfo = () => {
-      const panel = $('moon-info');
-      setMoonInfoOpen(panel && panel.dataset.collapsed === 'true');
-    };
-    $('moon-info-toggle').addEventListener('click', (event) => {
-      event.stopPropagation();
-      toggleMoonInfo();
-    });
-    $('moon-info-heading').addEventListener('click', toggleMoonInfo);
-    $('moon-info-heading').addEventListener('keydown', (event) => {
-      if (event.key !== 'Enter' && event.key !== ' ') return;
-      event.preventDefault();
-      toggleMoonInfo();
-    });
-    setMoonInfoOpen(false);
-  }
   if ($('label-density')) {
     const density = $('label-density');
     const MAX_VALUE = 4;
@@ -7569,13 +7655,6 @@ function wire() {
     });
     applyDensity();
   }
-  $('classes-toggle').addEventListener('click', () => {
-    const bar = $('map-label-bar');
-    if (!bar) return;
-    const collapsed = bar.dataset.collapsed === 'true';
-    bar.dataset.collapsed = String(!collapsed);
-    $('classes-toggle').setAttribute('aria-expanded', String(collapsed));
-  });
   $('name-language').addEventListener('change', (event) => {
     const wanted = event.target.value;
     state.language = wanted === 'en' || wanted === 'both' ? wanted : 'zh';
@@ -7644,20 +7723,35 @@ function wire() {
   if ($('map-label-reset')) {
     $('map-label-reset').addEventListener('click', () => { resetLabelSettings(); });
   }
-  if ($('overlay-toggle')) {
-    $('overlay-toggle').addEventListener('change', (event) => {
-      if (state.projection === 'globe' || state.projection === 'earth') {
-        event.target.checked = false;
-        state.overlayOn = false;
-        return;
+  $('crater-only-outlines').addEventListener('click', () => {
+    state.craterOnlyOutlines = !state.craterOnlyOutlines;
+    $('crater-only-outlines').setAttribute('aria-pressed', String(state.craterOnlyOutlines));
+    render();
+  });
+  $('overlay-toggle').addEventListener('click', () => {
+    if ($('overlay-toggle').disabled) return;
+    overlayRangeRequest += 1;
+    state.overlayOn = !state.overlayOn;
+    state.overlayRangeKey = '';
+    if (!state.overlayOn) state.overlayTexture = {};
+    updateOverlayAvailability();
+    setMapDisclosure($('map-window-overlay-fold'), state.overlayOn);
+    render();
+  });
+  for (const [id, key] of [['overlay-contours', 'overlayContours'], ['overlay-colors', 'overlayColors']]) {
+    $(id).addEventListener('click', () => {
+      if ($(id).disabled) return;
+      if (state.overlayOn) {
+        state[key] = !state[key];
+      } else {
+        state.overlayOn = true;
+        state.overlayContours = key === 'overlayContours';
+        state.overlayColors = key === 'overlayColors';
+        state.overlayRangeKey = '';
+        setMapDisclosure($('map-window-overlay-fold'), true);
       }
-      state.overlayOn = !!event.target.checked;
-      state.overlayRangeManual = false;
-      state.overlayRangeKey = '';
-      if ($('overlay-options')) $('overlay-options').hidden = !state.overlayOn;
-      clearProjectionSource();
-      clearOverlaySource();
-      render();
+      updateOverlayAvailability();
+      overlayTilesChanged();
     });
   }
   if ($('overlay-options')) {
@@ -7666,10 +7760,17 @@ function wire() {
       refreshOverlayColorbar();
       overlayTilesChanged();
     };
+    const scale = $('overlay-scale');
+    scale.addEventListener('click', () => {
+      const logarithmic = scale.value === 'linear';
+      scale.value = logarithmic ? 'log' : 'linear';
+      scale.textContent = logarithmic ? '对数' : '线性';
+      schedule();
+    });
     for (const id of ['overlay-interval', 'overlay-contour-scale',
                       'overlay-alpha', 'overlay-line-alpha',
                       'overlay-line-color', 'overlay-line-width',
-                      'overlay-scale', 'overlay-palette']) {
+                      'overlay-palette']) {
       const control = $(id);
       if (!control) continue;
       control.addEventListener('input', schedule);
@@ -7679,7 +7780,10 @@ function wire() {
       const handle = $('overlay-handle-' + kind);
       if (!handle) continue;
       handle.addEventListener('pointerdown', (event) => {
-        if (kind === 'min' || kind === 'max') state.overlayRangeManual = true;
+        if (kind === 'min' || kind === 'max') {
+          overlayRangeRequest += 1;
+          state.overlayRangeManual = true;
+        }
         state.overlayDragKind = kind;
         overlaySetFromFraction(kind, overlayTrackFraction(event, kind));
         if (event.preventDefault) event.preventDefault();
@@ -7725,6 +7829,7 @@ function wire() {
     }
     if ($('overlay-lock-height')) {
       $('overlay-lock-height').addEventListener('click', () => {
+        overlayRangeRequest += 1;
         state.overlayHeightLocked = !state.overlayHeightLocked;
         state.overlayRangeManual = state.overlayHeightLocked;
         $('overlay-lock-height').setAttribute(
@@ -7765,11 +7870,7 @@ function wire() {
     updateOverlayAvailability();
     clampCenter();
     state.tiles.clear();
-    clearOverlaySource();
-    state.sourceCanvas = null;
-    state.sourcePixels = null;
-    state.sourceKey = '';
-    state.sourceReadyKey = '';
+    clearProjectionSource();
     render();
     scheduleFeatures();
     if (isGlobeLike()) settleCanvasUntilLoaded();
@@ -7813,24 +7914,35 @@ function wire() {
       state.lightingOn = false;
       state.lightingKey = '';
       state.tiles.clear();
-      state.sourceCanvas = null;
-      state.sourcePixels = null;
-      state.sourceKey = '';
-      state.sourceReadyKey = '';
+      state.baseTexture = {};
       render();
     }
   });
 
-  for (const input of document.querySelectorAll('.mark-chip input')) {
-    input.addEventListener('change', () => {
-      readMarks();
-      syncMarkChips();
-      render();
-    });
+  const markInputs = Array.from(document.querySelectorAll('.mark-chip input'));
+  const applyMarks = () => {
+    readMarks();
+    syncMarkChips();
+    render();
+  };
+  for (const input of markInputs) {
+    input.addEventListener('change', applyMarks);
   }
+  $('marks-all').addEventListener('click', () => {
+    const checked = markInputs.some((input) => !input.checked);
+    for (const input of markInputs) input.checked = checked;
+    applyMarks();
+  });
   readMarks();
   syncMarkChips();
-  wireSplitters();
+  $('graticule-spacing').addEventListener('input', (event) => {
+    state.graticuleSpacing = GRATICULE_SPACINGS[Number(event.target.value)] || 0;
+    const text = state.graticuleSpacing ? `${state.graticuleSpacing}°` : '自动';
+    $('graticule-spacing-value').textContent = text;
+    event.target.setAttribute('aria-valuetext', text);
+    render();
+  });
+  wireMapWorkspace();
   wireMeasureChart();
   wirePhotoLibrary();
   wireRightTabs();
@@ -8021,30 +8133,9 @@ function wire() {
       if (state.fullscreen) setMapFullscreen(false);
     }
   });
-  window.addEventListener('resize', () => { resizeCanvas(); syncSplitters(); });
+  window.addEventListener('resize', resizeCanvas);
   if (window.ResizeObserver) {
     new ResizeObserver(() => resizeCanvas()).observe(stage);
-  }
-}
-
-function syncSplitters() {
-  const root = document.documentElement;
-  const limit = Math.max(200, window.innerWidth - 420);
-  for (const [variable, target, fallback] of [
-    ['--left-w', 'left', 250], ['--right-w', 'right', 286],
-  ]) {
-    const width = parseFloat(getComputedStyle(root).getPropertyValue(variable));
-    const panel = splitterPanel(target);
-    const collapsed = panel && panel.dataset.collapsed === 'true';
-    if (collapsed || width === 0) {
-      if (panel) panel.dataset.collapsed = 'true';
-      root.style.setProperty(variable, '0px');
-    } else if (Number.isFinite(width)) {
-      root.style.setProperty(variable, `${Math.round(clamp(width, 170, limit))}px`);
-    } else {
-      root.style.setProperty(variable, `${fallback}px`);
-    }
-    syncCollapseHandle(target);
   }
 }
 
@@ -8077,11 +8168,11 @@ function settleCanvasUntilLoaded() {
         && (Math.abs(rect.width - state.width) > 0.5
             || Math.abs(rect.height - state.height) > 0.5)) {
       resizeCanvas();
-    } else if (!state.sourceReadyKey) {
+    } else if (!state.baseTexture.readyKey) {
       render();
     }
     frames += 1;
-    if (frames < 30 && !state.sourceReadyKey) {
+    if (frames < 30 && !state.baseTexture.readyKey) {
       requestAnimationFrame(step);
     }
   };
@@ -8092,9 +8183,7 @@ async function boot() {
   wire();
   resizeCanvas();
   settleCanvasUntilLoaded();
-  // A side panel can still be finishing its CSS transition after the first
-  // frames.  Re-measure once the transition has certainly stopped; this is a
-  // no-op when the canvas already matches and the source is ready.
+  // Recheck the stage after the initial page layout has settled.
   for (const delay of [120, 400, 1200]) {
     setTimeout(() => {
       const rect = stage.getBoundingClientRect();
@@ -8102,7 +8191,7 @@ async function boot() {
           && (Math.abs(rect.width - state.width) > 0.5
               || Math.abs(rect.height - state.height) > 0.5)) {
         resizeCanvas();
-      } else if (!state.sourceReadyKey) {
+      } else if (!state.baseTexture.readyKey) {
         render();
       }
     }, delay);

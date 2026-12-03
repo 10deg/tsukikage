@@ -77,6 +77,10 @@ _BASE_FRAME = "J2000"
 _MOON_BODY = "MOON"
 _EARTH_BODY = "EARTH"
 
+# Binary PCK class IDs for the terrestrial and lunar orientation series.
+_ITRF93_CLASS_ID = 3000
+_MOON_PA_DE440_CLASS_ID = 31008
+
 #: The one lock every SPICE call is serialised on.  Re-entrant, because loading
 #: the pool is itself a sequence of calls that must be atomic with respect to
 #: readers in other threads.
@@ -158,7 +162,10 @@ class SpiceConstants:
 class KernelSession:
     """An immutable description of the currently loaded kernel pool."""
 
-    __slots__ = ("settings", "loaded", "coverage", "constants")
+    __slots__ = (
+        "settings", "loaded", "coverage", "constants",
+        "earth_orientation_coverage", "lunar_orientation_coverage",
+    )
 
     def __init__(
         self,
@@ -166,11 +173,16 @@ class KernelSession:
         loaded: Tuple[str, ...],
         coverage: Optional[Tuple[float, float]],
         constants: SpiceConstants,
+        *,
+        earth_orientation_coverage: Tuple[Tuple[float, float], ...] = (),
+        lunar_orientation_coverage: Tuple[Tuple[float, float], ...] = (),
     ) -> None:
         self.settings = settings
         self.loaded = loaded
         self.coverage = coverage
         self.constants = constants
+        self.earth_orientation_coverage = earth_orientation_coverage
+        self.lunar_orientation_coverage = lunar_orientation_coverage
 
     # -- convenience proxies ------------------------------------------------
     @property
@@ -318,6 +330,17 @@ def _bsp_coverage(paths: Iterable[Path]) -> Optional[Tuple[float, float]]:
     return (min(lows), max(highs))
 
 
+def _pck_coverage(
+    paths: Iterable[Path], class_id: int
+) -> Tuple[Tuple[float, float], ...]:
+    """Binary PCK coverage in ET, retaining any gaps between intervals."""
+    window = spice.cell_double(2048)
+    for path in paths:
+        if path.suffix.lower() == ".bpc":
+            spice.pckcov(str(path), class_id, window)
+    return tuple(spice.wnfetd(window, index) for index in range(spice.wncard(window)))
+
+
 def _validate_kernels(settings: Settings) -> Tuple[Path, ...]:
     missing = [
         name
@@ -393,13 +416,17 @@ def init_kernels(
 
             constants = _read_constants()
             coverage = _bsp_coverage(paths)
-        _LOADED_FILES = tuple(path.name for path in paths)
-        _SESSION = KernelSession(
-            settings=settings,
-            loaded=_LOADED_FILES,
-            coverage=coverage,
-            constants=constants,
-        )
+            earth_orientation = _pck_coverage(paths, _ITRF93_CLASS_ID)
+            lunar_orientation = _pck_coverage(paths, _MOON_PA_DE440_CLASS_ID)
+            _LOADED_FILES = tuple(path.name for path in paths)
+            _SESSION = KernelSession(
+                settings=settings,
+                loaded=_LOADED_FILES,
+                coverage=coverage,
+                constants=constants,
+                earth_orientation_coverage=earth_orientation,
+                lunar_orientation_coverage=lunar_orientation,
+            )
         return _SESSION
 
 

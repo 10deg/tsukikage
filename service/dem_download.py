@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
+from . import __version__
+
 DEM_URL = (
     "https://asc-pds-services.s3.us-west-2.amazonaws.com/mosaic/"
     "Lunar_LRO_LOLA_Global_LDEM_118m_Mar2014.tif"
@@ -33,7 +35,7 @@ DEM_FILENAME = "Lunar_LRO_LOLA_Global_LDEM_118m_Mar2014.tif"
 DEM_BYTES = 8_494_203_833
 DEFAULT_CHUNK = 64 * 1024 * 1024
 DEFAULT_WORKERS = 16
-USER_AGENT = "Tsukikage/1.7.7 (+https://github.com/10deg/tsukikage)"
+USER_AGENT = f"Tsukikage/{__version__} (+https://github.com/10deg/tsukikage)"
 
 
 class DemDownloadError(RuntimeError):

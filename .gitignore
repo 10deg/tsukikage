@@ -54,6 +54,8 @@ out/
 # screenshots, sample output.  An image the README itself shows is repository
 # content, not an artefact, so this one directory is let through.
 !assets/*.png
+!/web/static/tsukikage-logo.png
+!web/static/tsukikage-logo.png
 
 # ---- not shipped -----------------------------------------------------------
 # Design notes: the repository is the code, the docs are the working record.
@@ -118,6 +120,7 @@ AGENTS.md
 !/tools/_striped_tiff.py
 !/tools/fetch_lola_global.py
 !/tools/fetch_lola_512.py
+!/tools/fetch_lola_128.py
 !/tools/fetch_sldem_512.py
 
 # Locally saved page settings and scratch configs.

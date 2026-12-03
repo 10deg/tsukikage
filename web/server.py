@@ -26,12 +26,15 @@ import base64
 import hashlib
 import io
 import itertools
+import csv
+import hashlib
 import json
 import math
 import os
 import re
 import select
 import shutil
+import zipfile
 import socket
 import subprocess
 import sys
@@ -42,6 +45,7 @@ import traceback
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache, partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,13 +60,27 @@ import numpy as np  # noqa: E402
 import moonlib  # noqa: E402
 from moonlib.annotations import CLASS_LABELS, FEATURE_CLASSES, feature_class  # noqa: E402
 from moonlib.annotations import (  # noqa: E402
-    disk_frame, plan_annotations, region_frame,
+    GroundFrameProjection, disk_frame, plan_annotations, region_frame,
 )
-from moonlib.clair_obscur import display_label, load_clair_obscur  # noqa: E402
+from moonlib.clair_obscur import (  # noqa: E402
+    CLAIR_OBSCUR_FILE, COLUMNS as CLAIR_COLUMNS, ORIGINAL_COLUMN,
+    clair_rows, display_label, load_clair_obscur, read_clair_rows, spec_key,
+)
 from moonlib.crescent import crescent_geometry  # noqa: E402
-from moonlib.events import clair_obscur_events, event_metrics  # noqa: E402
+from moonlib.events import (  # noqa: E402
+    DAYLIGHT_INVISIBLE_PLANETS, MoonEvent, clair_obscur_events, event_metrics,
+)
+from moonlib.frames import moon_fixed_unit_vector, vector_to_spherical  # noqa: E402
 from moonlib.labelpaint import find_label_font, paint_annotation_plan  # noqa: E402
 from moonlib.models import MoonRenderSettings  # noqa: E402
+from moonlib.moonview import (  # noqa: E402
+    MAX_TILE_RESOLUTION, _band_workers, _region_camera, _selection_ground_frame,
+    _straight_disk_radiance,
+)
+from moonlib.observing import landform_windows, point_observing_windows  # noqa: E402
+from moonlib.photoproject import (  # noqa: E402
+    clip_photo_tile, model_texture, photo_footprint, validate_project,
+)
 
 STATIC = Path(__file__).resolve().parent / "static"
 
@@ -95,7 +113,7 @@ IDENTITY_PROCESSING = {
     "gamma": 1.0,
 }
 PREVIEW_SAMPLES = 1
-PREVIEW_SHADOW_STEPS = 24
+PREVIEW_SHADOW_STEPS = 48
 #: A whole-disk frame is at most 10000 px across, i.e. 370 m/px: 64 steps is
 #: already finer than the terrain it samples.  Close-ups are the ones that need
 #: depth, and 1.3.4 settled on 256 there (a grazing shadow edge is quantised by
@@ -117,6 +135,10 @@ REGION_SHADOW_STEPS = 256
 #: whole-disk export's ceiling: a fine regional product (0.0592 km/px) over a
 #: 500 km box needs ~8 700 px, and the old 8192 cut that request off just short.
 MAX_PREVIEW_PX = 3000
+DISK_SCALE_KM = 3697.0
+DISK_HI_SCALES = {3000: 1.0, 4000: 0.5, 5000: 0.5, 6000: 0.5,
+                  8000: 0.25, 10000: 0.25}
+DISK_PYRAMID_DETAIL = 1
 MAX_OUTPUT_PX = 10000
 #: Default decimation of the colour mosaic cache: 2 keeps the old 19 px/deg
 #: (~1.6 km/px) bake, which is small.  A finer cache (0 is the source's full
@@ -178,6 +200,16 @@ def _combined_cancel(
         return False
 
     return cancelled
+
+
+def _transparent_disk(options: Any) -> bool:
+    return isinstance(options, dict) and options.get("format") == "png" and options.get("background") is False
+
+
+def _check_disk_cancelled(cancel: Optional[Callable[[], bool]]) -> None:
+    if cancel is not None and cancel():
+        raise moonlib.MoonlibError("全月面渲染已终止。")
+
 
 #: last few are kept -- an animation is a file, not a session, so a handful is a
 #: courtesy and a hundred is a leak.
@@ -428,12 +460,22 @@ def _roughness(bag: Any) -> float:
 
 
 def _terrain_denoise(bag: Any) -> int:
-    """0 off, 1 light, 2 strong; anything else means off."""
+    """0 off, 1 light, 2 strong, 3 solar shading normals only."""
     try:
         value = int((bag or {}).get("terrain_denoise") or 0)
     except (TypeError, ValueError):
         return 0
-    return max(0, min(2, value))
+    return 3 if value == 3 else max(0, min(2, value))
+
+
+def _eclipse_photo_options(request: Dict[str, Any], block: str) -> Dict[str, Any]:
+    on = _light_option(request, block, "eclipse_photo_hdr").get("eclipse_photo_hdr")
+    value = _light_option(request, block, "eclipse_photo_strength").get("eclipse_photo_strength")
+    strength = max(0.0, min(1.0, _finite(value, 1.0)))
+    return {
+        "eclipse_photo_hdr": on is True or str(on).strip().lower() in {"1", "true", "on"},
+        "eclipse_photo_strength": strength,
+    }
 
 
 def _surface_texture(bag: Any) -> bool:
@@ -622,189 +664,84 @@ def _ellipse_region_mask(width: int, height: int) -> np.ndarray:
     return np.asarray(image, dtype=np.float32) / 255.0
 
 
-def _orthorectify_ellipse(
-    image: np.ndarray,
-    view: Any,
-    region: Any,
-    ellipse: Any,
-    rotation_deg: float,
-    terrain: Any,
-) -> np.ndarray:
-    """Resample a perspective close-up into the corrected ellipse frame.
+def _selection_ground_bounds(selection: Dict[str, Any]):
+    bounds = selection.get("ground_box")
+    if bounds is None:
+        return None
+    try:
+        bounds = tuple(float(value) for value in bounds)
+    except (TypeError, ValueError) as error:
+        raise moonlib.MoonlibError("选框的投影范围须为四个有限数值。") from error
+    if len(bounds) != 4 or not all(np.isfinite(bounds)):
+        raise moonlib.MoonlibError("选框的投影范围须为四个有限数值。")
+    return bounds
 
-    The renderer produces a photograph: near the limb the selected ground
-    patch is foreshortened.  A projection-corrected selection asks for the
-    ground patch itself, so the finished frame is resampled through the same
-    tangent plane the live preview uses.  The output keeps the requested pixel
-    size; the standard ellipse is fitted inside it, with black around it.
-    """
-    array = np.asarray(image, dtype=np.float32)
-    height, width = array.shape[:2]
-    frame = region_frame(
-        view,
-        float(region.lon_deg), float(region.lat_deg), float(region.span_km),
-        int(width), int(height),
-        rotation_deg=float(rotation_deg), terrain=terrain,
-        target_elevation_km=float(region.target_elevation_km),
-    )
-    half_w = max(float(ellipse.ground_half_width_km), 1e-6)
-    half_h = max(float(ellipse.ground_half_height_km), 1e-6)
-    aspect = half_w / half_h
-    if width / max(height, 1) > aspect:
-        ellipse_w = height * aspect
-        ellipse_h = float(height)
+
+def _corrected_ground_frame(patch: Any, width: int, height: int, ellipse: bool):
+    if ellipse:
+        w, h = patch.ground_half_width_km, patch.ground_half_height_km
+        bounds = (-w, w, -h, h)
     else:
-        ellipse_w = float(width)
-        ellipse_h = width / max(aspect, 1e-9)
-    yy, xx = np.mgrid[0:height, 0:width].astype(np.float64)
-    u = (xx + 0.5 - width / 2.0) / max(ellipse_w / 2.0, 1e-9)
-    v = (height / 2.0 - (yy + 0.5)) / max(ellipse_h / 2.0, 1e-9)
-    inside = u * u + v * v <= 1.0
-    gx = u * half_w
-    gy = v * half_h
-    reference = float(ellipse.reference_radius_km)
-    height_km = np.sqrt(np.maximum(reference * reference - gx * gx - gy * gy, 0.0))
-    points = (
-        height_km[..., None] * np.asarray(ellipse.up0)[None, None, :]
-        + gx[..., None] * np.asarray(ellipse.u)[None, None, :]
-        + gy[..., None] * np.asarray(ellipse.v)[None, None, :]
-    )
-    flat = (points / reference).reshape(-1, 3)
-    projected = frame.project_directions(flat)
-    src_x = np.asarray(projected["x"], dtype=np.float64).reshape(height, width)
-    src_y = np.asarray(projected["y"], dtype=np.float64).reshape(height, width)
-    facing = np.asarray(projected["facing"], dtype=bool).reshape(height, width)
-    inside &= facing & (src_x >= 0.0) & (src_x <= width - 1.0) \
-        & (src_y >= 0.0) & (src_y <= height - 1.0)
-    x0 = np.floor(src_x).astype(np.int64)
-    y0 = np.floor(src_y).astype(np.int64)
-    x1 = np.clip(x0 + 1, 0, width - 1)
-    y1 = np.clip(y0 + 1, 0, height - 1)
-    x0 = np.clip(x0, 0, width - 1)
-    y0 = np.clip(y0, 0, height - 1)
-    fx = (src_x - np.floor(src_x))[..., None]
-    fy = (src_y - np.floor(src_y))[..., None]
-    if array.ndim == 2:
-        fx = fx[..., 0]
-        fy = fy[..., 0]
-    top = array[y0, x0] * (1.0 - fx) + array[y0, x1] * fx
-    bottom = array[y1, x0] * (1.0 - fx) + array[y1, x1] * fx
-    sampled = top * (1.0 - fy) + bottom * fy
-    out = np.zeros_like(array)
-    mask = inside[..., None] if array.ndim == 3 else inside
-    out = np.where(mask, sampled, out)
-    return out
+        bounds = patch.ground_box
+    x0, x1, y0, y1 = bounds
+    return {
+        "bounds_km": list(bounds),
+        "km_per_pixel": max((x1 - x0) / width, (y1 - y0) / height),
+        "radius_km": float(patch.reference_radius_km),
+        "up": patch.up0.tolist(),
+        "u": patch.u.tolist(),
+        "v": patch.v.tolist(),
+        "ellipse": ellipse,
+    }
 
 
-def _projected_ellipse_region_mask(
-    view: Any,
-    ellipse: Any,
-    width: int,
-    height: int,
-    target_elevation_km: float,
-    terrain: Any,
-) -> np.ndarray:
-    """Rasterise the elliptical selector's *deformed* footprint.
-
-    A plain ellipse in the finished frame is the sky-plane shape.  Against the
-    limb that shape is wrong: the cone of rays meets the sphere in a curve that
-    runs along the limb, and the page draws exactly that curve.  The mask has
-    to use the same one, or the exported picture is cut by a circle the reader
-    never drew.
-
-    The boundary is computed on the reference sphere by
-    :func:`moonlib.selection_ellipse_boundary` and projected through the
-    renderer's own frame, so the mask and the picture cannot disagree about
-    where the selector went.
-    """
-    from PIL import Image, ImageDraw
-
-    width = max(8, int(width))
-    height = max(8, int(height))
-    distance = float(view.distance_km)
-    span_km = 2.0 * distance * math.tan(
-        math.radians(float(ellipse.fov_radius_arcsec) / 3600.0)
-    )
-    frame = region_frame(
-        view, float(ellipse.lon_deg), float(ellipse.lat_deg), span_km, width, height,
-        rotation_deg=float(ellipse.rotation_deg), terrain=terrain,
-        target_elevation_km=float(target_elevation_km),
-    )
-    lonlat = ellipse.boundary_lonlat(721)
-    projected = frame.project(lonlat[:, 1], lonlat[:, 0], 0.0)
-    scale = min(1.0, 2048.0 / max(width, height))
-    mask_w = max(8, int(round(width * scale)))
-    mask_h = max(8, int(round(height * scale)))
-    points = [
-        (float(x) * scale, float(y) * scale)
-        for x, y in zip(projected["x"], projected["y"])
-        if math.isfinite(float(x)) and math.isfinite(float(y))
-    ]
-    if len(points) < 3:
-        # A degenerate projection (a selection almost exactly on the far-side
-        # limit) still has to produce a frame; fall back to the sky ellipse
-        # rather than masking the whole picture black.
-        return _ellipse_region_mask(width, height)
-    canvas = Image.new("L", (mask_w, mask_h), 0)
-    ImageDraw.Draw(canvas).polygon(points, fill=255)
-    if (mask_w, mask_h) != (width, height):
-        canvas = canvas.resize((width, height), Image.BILINEAR)
-    return np.asarray(canvas, dtype=np.float32) / 255.0
+def _orthorectify_region(
+    sunlit: np.ndarray, earthshine: Optional[np.ndarray], frame: Any,
+    ground: Dict[str, Any], width: int, height: int,
+):
+    """Sample both radiance components onto the same rectangular or elliptical patch."""
+    x0, x1, y0, y1 = ground["bounds_km"]
+    step = ground["km_per_pixel"]
+    radius = ground["radius_km"]
+    gx = ((np.arange(width) + 0.5 - width / 2) * step + (x0 + x1) / 2)[None, :]
+    up, u, v = (np.asarray(ground[key]) for key in ("up", "u", "v"))
+    components = [sunlit] if earthshine is None else [sunlit, earthshine]
+    outputs = [np.zeros((height, width) + image.shape[2:], dtype=np.float32)
+               for image in components]
+    covered = 0
+    for first in range(0, height, 128):
+        last = min(first + 128, height)
+        gy = ((height / 2 - np.arange(first, last) - 0.5) * step + (y0 + y1) / 2)[:, None]
+        z2 = radius * radius - gx * gx - gy * gy
+        gx_local, gy_local = (2 * gx - x0 - x1) / (x1 - x0), (2 * gy - y0 - y1) / (y1 - y0)
+        if ground["ellipse"]:
+            inside = gx_local * gx_local + gy_local * gy_local <= 1.0
+        else:
+            inside = (np.abs(gx_local) <= 1) & (np.abs(gy_local) <= 1)
+        inside &= z2 >= 0
+        normal = (np.sqrt(np.maximum(z2, 0.0))[..., None] * up
+                  + gx[..., None] * u + gy[..., None] * v) / radius
+        projected = frame.project_directions(normal.reshape(-1, 3))
+        band_shape = (last - first, width)
+        sx, sy = (projected[key].reshape(band_shape) for key in ("x", "y"))
+        inside &= np.einsum("...i,i->...", normal, frame.origin) > radius
+        inside &= (sx >= -0.5) & (sx <= frame.width - 0.5)             & (sy >= -0.5) & (sy <= frame.height - 0.5)
+        covered += np.count_nonzero(inside)
+        sx = np.clip(sx[inside], 0, frame.width - 1)
+        sy = np.clip(sy[inside], 0, frame.height - 1)
+        ix, iy = sx.astype(np.intp), sy.astype(np.intp)
+        jx, jy = np.minimum(ix + 1, frame.width - 1), np.minimum(iy + 1, frame.height - 1)
+        for image, output in zip(components, outputs):
+            fx, fy = (sx - ix), (sy - iy)
+            if image.ndim == 3:
+                fx, fy = fx[:, None], fy[:, None]
+            top = image[iy, ix] * (1 - fx) + image[iy, jx] * fx
+            bottom = image[jy, ix] * (1 - fx) + image[jy, jx] * fx
+            output[first:last][inside] = top * (1 - fy) + bottom * fy
+    return outputs[0], outputs[1] if earthshine is not None else None, covered / (height * width)
 
 
-def _corrected_region_mask(
-    view: Any,
-    correction: Any,
-    lon_deg: float,
-    lat_deg: float,
-    rotation_deg: float,
-    width: int,
-    height: int,
-    target_elevation_km: float,
-    terrain: Any,
-) -> np.ndarray:
-    """Rasterise the irregular selection into the rendered frame.
-
-    The close-up camera covers the smallest sky box around the irregular
-    selection.  Every boundary sample is projected through that same camera
-    (``region_frame`` is the renderer's own frame), and the polygon between
-    them is filled.  The mask is built at a capped resolution and resized, so a
-    10 000 px frame does not allocate a second 10 000 px polygon buffer.
-    """
-    from PIL import Image, ImageDraw
-
-    width = max(8, int(width))
-    height = max(8, int(height))
-    distance = float(view.distance_km)
-    span_km = 2.0 * distance * math.tan(
-        math.radians(float(correction.fov_radius_arcsec) / 3600.0)
-    )
-    frame = region_frame(
-        view, float(lon_deg), float(lat_deg), span_km, width, height,
-        rotation_deg=float(rotation_deg), terrain=terrain,
-        target_elevation_km=float(target_elevation_km),
-    )
-    lonlat = correction.boundary_lonlat(361)
-    projected = frame.project(lonlat[:, 1], lonlat[:, 0], 0.0)
-    scale = min(1.0, 2048.0 / max(width, height))
-    mask_w = max(8, int(round(width * scale)))
-    mask_h = max(8, int(round(height * scale)))
-    points = [
-        (float(x) * scale, float(y) * scale)
-        for x, y in zip(projected["x"], projected["y"])
-    ]
-    canvas = Image.new("L", (mask_w, mask_h), 0)
-    if len(points) >= 3:
-        ImageDraw.Draw(canvas).polygon(points, fill=255)
-    if (mask_w, mask_h) != (width, height):
-        canvas = canvas.resize((width, height), Image.BILINEAR)
-    return np.asarray(canvas, dtype=np.float32) / 255.0
-
-
-#: Tone curves for the single-component exports, mirroring
-#: :func:`moonlib.plotting.write_radiance_png`: the CLI writes the earthshine
-#: with a linear tone auto-exposed to its own range, and the page has to produce
-#: the same picture or the two are not the same product.
+# Match the single-component tone curves used by CLI exports.
 _COMPONENT_TONES = {"sunlit": "srgb", "earthshine": "linear"}
 
 
@@ -854,11 +791,20 @@ def _component_image(render: Any, component: str) -> np.ndarray:
     # The same 99.9th percentile the renderer meters on, so the two agree about
     # what "correctly exposed" means.
     peak = float(np.percentile(positive, 99.9))
+    radiance = values / max(peak, 1e-30)
+    alpha = getattr(render, "disk_alpha", None)
+    if alpha is not None:
+        _straight_disk_radiance(radiance, alpha)
     return apply_tone_mapping(
-        values / max(peak, 1e-30),
-        tone=_COMPONENT_TONES[component],
+        radiance, tone=_COMPONENT_TONES[component],
         auto_exposure=False,
+        eclipse_hdr_strength=_component_eclipse_strength(render, component),
     )
+
+
+def _component_eclipse_strength(render: Any, component: str) -> float:
+    stats = getattr(render, "stats", None) or {}
+    return float(stats.get("eclipse_hdr_strength", 0.0)) if component == "sunlit" else 0.0
 
 
 def _component_linear(render: Any, component: str) -> np.ndarray:
@@ -876,17 +822,15 @@ def _component_linear(render: Any, component: str) -> np.ndarray:
 class _ExposedRender:
     """Just enough of a ``MoonRender`` for :func:`moonlib.sdr_hdr_pair`.
 
-    The pair only reads ``image``, the two radiance components and
-    ``stats["exposure_scale"]`` -- so one component that has already been
-    exposed can be handed over as if it were a whole render, with the exposure
-    folded into the array (``exposure_scale = 1``).
+    The component carries its own exposure (``exposure_scale = 1``) and
+    the photographic grade the pair will apply after measuring the white level.
     """
 
-    def __init__(self, image: np.ndarray, linear: np.ndarray) -> None:
+    def __init__(self, image: np.ndarray, linear: np.ndarray, strength: float) -> None:
         self.image = image
         self.sunlit = linear
         self.earthshine = None
-        self.stats = {"exposure_scale": 1.0}
+        self.stats = {"exposure_scale": 1.0, "eclipse_hdr_strength": strength}
 
 
 def _tz_offset(request: Dict[str, Any]) -> float:
@@ -927,6 +871,70 @@ def parse_viewpoint(request: Dict[str, Any]) -> str:
         return "earth"
 
 
+def _manual_light_view(view: Any, request: Dict[str, Any]):
+    light = request.get("manual_sun")
+    if light is None:
+        return view
+    if not isinstance(light, dict):
+        raise moonlib.MoonlibError("手动光照参数无效。")
+    lon, lat = _ground_pair(light, "光照参考点")
+    altitude = _opt_f(light, "altitude_deg")
+    azimuth = {"N": 0, "E": 90, "S": 180, "W": 270}.get(str(light.get("direction")))
+    if altitude is None or not -90 <= altitude <= 90 or azimuth is None:
+        raise moonlib.MoonlibError("手动光照需要东南西北方位及 −90–90° 的高度。")
+    up = moon_fixed_unit_vector(lat, lon)
+    arc = math.radians(lon)
+    east = np.array([-math.sin(arc), math.cos(arc), 0.0])
+    north = np.cross(up, east)
+    az, alt = math.radians(azimuth), math.radians(altitude)
+    direction = math.sin(alt) * up + math.cos(alt) * (math.cos(az) * north + math.sin(az) * east)
+    solar = vector_to_spherical(direction)
+    phase_cos = float(np.clip(np.dot(direction, view.observer_direction), -1, 1))
+    return replace(view, sun_direction=tuple(direction), sub_solar_lon_deg=solar.lon_deg,
+                   sub_solar_lat_deg=solar.lat_deg, colongitude_deg=(90.0 - solar.lon_deg) % 360.0,
+                   phase_angle_deg=math.degrees(math.acos(phase_cos)),
+                   illuminated_fraction=0.5 * (1.0 + phase_cos), artificial_light=True)
+
+
+def _render_sun(view: Any) -> Dict[str, float]:
+    return {"lon": view.sub_solar_lon_deg, "lat": view.sub_solar_lat_deg}
+
+
+MODEL_PHOTO_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _model_photo(request: Dict[str, Any]):
+    bag = request.get("photo_texture")
+    if bag is None:
+        return None
+    if not isinstance(bag, dict):
+        raise moonlib.MoonlibError("实拍纹理需要照片和 MoonLabeler 工程。")
+    project = dict(validate_project(bag.get("project")))
+    url = str(bag.get("image") or "")
+    header, comma, encoded = url.partition(",")
+    if not comma or not header.startswith("data:") or not header.endswith(";base64"):
+        raise moonlib.MoonlibError("实拍纹理缺少照片。")
+    if len(encoded) > 4 * ((MODEL_PHOTO_MAX_BYTES + 2) // 3):
+        raise moonlib.MoonlibError("照片超过 64 MB。")
+    from PIL import Image, ImageOps
+
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        if len(raw) > MODEL_PHOTO_MAX_BYTES:
+            raise ValueError("照片超过 64 MB")
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.width * source.height > 80_000_000:
+                raise ValueError("照片像素过多")
+            image = ImageOps.exif_transpose(source).convert("RGBA")
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise moonlib.MoonlibError(f"无法读取照片：{error}") from error
+    declared = project.get("image_size")
+    if declared is not None and tuple(declared) != image.size:
+        raise moonlib.MoonlibError("照片尺寸与 MoonLabeler 工程的 image_size 不一致。")
+    project["image_size"] = list(image.size)
+    return project, np.asarray(image)
+
+
 # ---------------------------------------------------------------------------
 # the two things the page can ask for
 # ---------------------------------------------------------------------------
@@ -956,6 +964,14 @@ def _finest_baked_albedo_detail(dem_source: Optional[Path]) -> Optional[int]:
         except (OSError, ValueError, TypeError, KeyError):
             continue
     return min(details) if details else None
+
+
+def _disk_albedo_detail(dem_source: Optional[Path]) -> int:
+    # Keep enough LROC samples for the 128 ppd source to improve the native
+    # full-disk frame. At detail 2 the colour mosaic would still cap it at 2300 px.
+    default = 1 if dem_source and dem_source.stem.lower().startswith("ldem_128") else ALBEDO_DETAIL
+    cached = _finest_baked_albedo_detail(dem_source)
+    return min(default, cached) if cached is not None else default
 
 
 def _baked_dem_sources() -> Dict[str, float]:
@@ -1045,6 +1061,13 @@ def _dem_source_file() -> Path:
     return moonlib.cache_dir() / "dem_source.json"
 
 
+def _discovered_dem_path(value: Path) -> Optional[Path]:
+    """Accept a raster's real path and return the ID used by the data menu."""
+    candidate = value.expanduser().resolve()
+    return next((path for path, _ in moonlib.discover_dem_sources()
+                 if path.resolve() == candidate), None)
+
+
 def _remembered_source() -> Optional[Path]:
     """The product the reader picked last time, if it is still on disk."""
     try:
@@ -1052,7 +1075,7 @@ def _remembered_source() -> Optional[Path]:
             _dem_source_file().read_text(encoding="utf-8"))["id"]))
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return chosen if any(path == chosen for path, _ in moonlib.discover_dem_sources()) else None
+    return _discovered_dem_path(chosen)
 
 
 def _pyramid_dem_source() -> Optional[Path]:
@@ -1568,6 +1591,8 @@ class MoonService:
             os.environ.get("MOONLIB_CLAIR_USER_CSV")
             or (self.settings.directory / "clair_obscur_user.csv")
         )
+        self._clair_builtin_path = moonlib.config.package_data_dir() / CLAIR_OBSCUR_FILE
+        self._clair_lock = threading.RLock()
         self._clair_specs_cache = None
         # The last geometric render, kept as *linear radiance*.  Blur, sharpen,
         # tone and the level controls are all operations on this array, so they
@@ -1624,10 +1649,9 @@ class MoonService:
         with self._lock:
             if self._terrain is None:
                 started = time.time()
-                finest = _finest_baked_albedo_detail(self._dem_source)
-                detail = ALBEDO_DETAIL if finest is None else finest
                 self._terrain = moonlib.open_terrain(
-                    dem=self._dem_source, albedo_detail=detail
+                    dem=self._dem_source, detail=DISK_PYRAMID_DETAIL,
+                    albedo_detail=_disk_albedo_detail(self._dem_source),
                 )
                 self._terrain_seconds = time.time() - started
             return self._terrain
@@ -1662,6 +1686,69 @@ class MoonService:
                 self._linear_view = None
 
     # -- 数据源 -----------------------------------------------------------
+    def disk_preview_modes(self, sources=None) -> Dict[str, Any]:
+        sources = moonlib.discover_dem_sources() if sources is None else sources
+        spacing = None
+        terrain = self._terrain
+        if terrain is not None:
+            spacing = terrain.dem.km_per_pixel(0)
+            if terrain.albedo is not None:
+                # The native image resolves both relief and the colour mosaic.
+                spacing = max(spacing, terrain.albedo.km_per_pixel(0))
+        if spacing is None:
+            spacing = next((km * (2 ** DISK_PYRAMID_DETAIL) for path, km in sources
+                            if path == self._dem_source), None)
+        return {
+            "native_px": min(MAX_DISK_PX, max(MIN_PX, round(DISK_SCALE_KM / spacing))) if spacing else 2300,
+            "hi": {str(width): scale for width, scale in DISK_HI_SCALES.items()
+                   if any(km <= scale for _, km in sources)},
+        }
+
+    def _disk_hi_terrain(self, scale: float,
+                         cancel: Optional[Callable[[], bool]] = None):
+        sources = [(path, km) for path, km in moonlib.discover_dem_sources() if km <= scale]
+        if not sources:
+            raise moonlib.MoonlibError(f"本地没有支持 {scale:g} km/px 的全球 DEM。")
+        source, spacing = max(sources, key=lambda item: item[1])
+        detail = max(0, math.floor(math.log2(scale / spacing)))
+        pyramid = self.terrain()
+        if source == self._dem_source and detail == DISK_PYRAMID_DETAIL:
+            return pyramid
+        terrain = moonlib.terrain
+        rasters = terrain.find_sources(dem=source)
+        cache = terrain.terrain_cache_root() / "disk-hi"
+        target = cache / terrain._cache_key(rasters, detail, 2, False)
+        manifest = target / "manifest.json"
+        if not manifest.is_file():
+            cache.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".building-", dir=cache) as directory:
+                staging = Path(directory)
+                baked = terrain.bake_terrain_cache(
+                    rasters, cache=staging, detail=detail, include_albedo=False,
+                    progress=lambda _fraction, _message: _check_disk_cancelled(cancel),
+                )
+                _check_disk_cancelled(cancel)
+                # Older interrupted builds can leave a directory with levels
+                # and no manifest. Only replace it after a complete build.
+                previous = staging / "incomplete"
+                if target.exists() and not manifest.is_file():
+                    try:
+                        target.rename(previous)
+                    except FileNotFoundError:
+                        pass
+                try:
+                    baked.rename(target)
+                except OSError:
+                    if not manifest.is_file():
+                        if previous.exists() and not target.exists():
+                            previous.rename(target)
+                        raise
+        refined = moonlib.open_terrain(
+            sources=rasters, detail=detail, include_albedo=False, cache=cache, bake=False,
+        )
+        refined.albedo = pyramid.albedo
+        return refined
+
     def data_sources(self) -> Dict[str, Any]:
         """Every global DEM this install can draw, plus the ones it knows about.
 
@@ -1687,6 +1774,10 @@ class MoonService:
                         "极区复用 LOLA 512")
             elif "ldem_512" in lowered:
                 note = "LOLA GDR V3.0，59.2 m 全球拼接"
+            elif lowered == "ldem_128.tif":
+                note = "LOLA GDR V3.0，237 m 全球数据"
+            elif lowered == "ldem_128_usgs.tif":
+                note = "USGS LOLA 重采样，237 m 全球数据"
             else:
                 note = ""
             sources.append({
@@ -1738,6 +1829,7 @@ class MoonService:
             "online": online,
             "pyramids": pyramids,
             "pyramid_selected": active_pyramid,
+            "disk_preview": self.disk_preview_modes(found),
         }
 
     def set_data_source(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -1751,13 +1843,13 @@ class MoonService:
         if wanted in (None, "", "auto"):
             chosen = moonlib.set_preferred_dem(_pyramid_dem_source())
         else:
-            available = {path.resolve() for path, _ in moonlib.discover_dem_sources()}
-            candidate = Path(str(wanted)).expanduser().resolve()
-            if candidate not in available:
+            candidate = Path(str(wanted))
+            source = _discovered_dem_path(candidate)
+            if source is None:
                 raise moonlib.MoonlibError(
                     f"数据源不在可用列表里：{candidate.name}"
                 )
-            chosen = moonlib.set_preferred_dem(candidate)
+            chosen = moonlib.set_preferred_dem(source)
         # The *pyramid* is deliberately left alone.  A full-disk frame at the
         # page's 10000 px ceiling is 370 m/px and only ever samples the 474 m
         # level, so rebuilding an 11 GB pyramid for a finer product would buy
@@ -1796,11 +1888,13 @@ class MoonService:
             self._dem_source = candidate
             self._terrain = None
         self._remember_pyramid(candidate)
+        self.terrain()
         payload = self.data_sources()
         return {
             "selected": str(candidate),
             "name": candidate.name,
             "pyramids": payload["pyramids"],
+            "disk_preview": payload["disk_preview"],
         }
 
     def _remember_pyramid(self, chosen: Optional[Path]) -> None:
@@ -1883,8 +1977,7 @@ class MoonService:
         started = time.time()
         try:
             sources = moonlib.terrain.find_sources(dem=source)
-            finest = _finest_baked_albedo_detail(source)
-            albedo_detail = ALBEDO_DETAIL if finest is None else finest
+            albedo_detail = _disk_albedo_detail(source)
 
             def progress(fraction: Any, message: Any) -> None:
                 with self._rebuild_lock:
@@ -1940,17 +2033,17 @@ class MoonService:
         return tuple(stamp)
 
     def catalogue(self) -> Tuple[Any, ...]:
-        """Named landforms, reloaded when a catalogue file changed.
-
-        The old cache was read once at service start; a corrected showpiece
-        latitude therefore stayed wrong until the whole server restarted.
-        """
+        """Named landforms, reloaded when a catalogue file changes."""
         with self._lock:
-            stamp = self._catalogue_stamp()
-            if self._catalogue is None or stamp != self._catalogue_stamp_cache:
-                self._catalogue = moonlib.annotation_catalogue()
-                self._catalogue_stamp_cache = stamp
-            return self._catalogue
+            return self._catalogue_locked()
+
+    def _catalogue_locked(self) -> Tuple[Any, ...]:
+        stamp = self._catalogue_stamp()
+        if self._catalogue is None or stamp != self._catalogue_stamp_cache:
+            self._catalogue = moonlib.annotation_catalogue()
+            self._catalogue_stamp_cache = stamp
+            self._feature_index = None
+        return self._catalogue
 
     def view(self, when_utc: str, site: moonlib.Observer,
              earth_albedo: float = 0.0, viewpoint: str = "earth"):
@@ -2050,7 +2143,11 @@ class MoonService:
             when.get("at") or None, site, viewpoint=viewpoint,
         )
         geometry = moonlib.view_summary(cached["view"])
+        render_view = _manual_light_view(cached["view"], request)
+        if render_view is not cached["view"]:
+            geometry["render_sun"] = _render_sun(render_view)
         geometry["report"] = cached["report"]
+        geometry["phase_events"] = _neighboring_phases(cached["view"].when_utc)
         geometry["utc_offset_hours"] = _tz_offset(request)
         try:
             geometry["lunar"] = moonlib.chinese_lunar_date(
@@ -2064,6 +2161,23 @@ class MoonService:
         when = request.get("when") or {}
         site = parse_observer(when)
         query = request.get("query") or {}
+        if query.get("target") == "landform_window":
+            start, end = query.get("start"), query.get("end")
+            if not start or not end:
+                raise moonlib.MoonlibError("请指定地貌观测窗口的起止时间。")
+            point = query.get("point")
+            if point is not None:
+                lon, lat = _ground_pair(point, "手动标注点")
+                diameter = _opt_f(point, "diameter_km")
+                if point.get("diameter_km") is not None and (diameter is None or diameter <= 0):
+                    raise moonlib.MoonlibError("标注点直径须为正数。")
+                return point_observing_windows(site, lat, lon, start, end, diameter_km=diameter)
+            name = str(query.get("feature") or "").strip().casefold()
+            feature = next((item for item in self.catalogue()
+                            if name and name in (item.name_en.casefold(), item.name_zh.casefold())), None)
+            if feature is None:
+                raise moonlib.MoonlibError("请指定地貌库中的地貌。")
+            return landform_windows(site, feature, start, end)
         result = moonlib.search_conditions(
             site,
             when.get("at") or None,
@@ -2073,6 +2187,7 @@ class MoonService:
             span_value=query.get("span_value"),
             span_unit=str(query.get("span_unit") or "month"),
             error=query.get("error"),
+            phase_deg=query.get("phase_deg"),
         )
         result["tz_offset_hours"] = _tz_offset(request)
         result["observer"] = site.as_dict()
@@ -2099,8 +2214,10 @@ class MoonService:
 
     def limits(self) -> Dict[str, Any]:
         """What the page may ask for, so it can promise the same numbers."""
+        cpu_count = os.cpu_count() or 1
         return {
             "preview_px": MAX_PREVIEW_PX,
+            "disk_preview": self.disk_preview_modes(),
             "output_px": MAX_OUTPUT_PX,
             "disk_px": MAX_DISK_PX,
             "min_px": MIN_PX,
@@ -2114,7 +2231,8 @@ class MoonService:
             "animation_max_frames": ANIMATION_MAX_FRAMES,
             # The page's 并行数 field must not promise more threads than the
             # host can run, and the renderer clamps to the same number.
-            "cpu_count": os.cpu_count() or 1,
+            "cpu_count": cpu_count,
+            "auto_band_workers": _band_workers(cpu_count),
             # The page prints this in its header, so "which build is this?" has
             # an answer without opening a terminal.
             "version": moonlib.__version__,
@@ -2645,6 +2763,7 @@ class MoonService:
             _earthshine(request.get("earthshine"))["earth_geometric_albedo"],
             parse_viewpoint(request),
         )
+        view = _manual_light_view(view, request)
         key = (
             width,
             round(float(view.sun_direction[0]), 4),
@@ -2745,7 +2864,8 @@ class MoonService:
              shadow_steps: int,
              cancel: Optional[Callable[[], bool]] = None,
              uncapped: bool = False,
-             ) -> Tuple[np.ndarray, Dict[str, Any]]:
+             ) -> Tuple[Any, Dict[str, Any]]:
+        _check_disk_cancelled(cancel)
         if not uncapped and int(width) > MAX_DISK_PX:
             raise moonlib.MoonlibError(
                 f"整月面最大 {MAX_DISK_PX} px（收到 {int(width)}）——"
@@ -2765,6 +2885,31 @@ class MoonService:
             when.get("at") or None, site, earth["earth_geometric_albedo"],
             viewpoint,
         )
+        render_view = _manual_light_view(view, request)
+        output_width = int(width)
+        preview_mode = (request.get("preview") or {}).get("mode")
+        hi_scale = None
+        if preview_mode in ("pyramid", "native", "upscaled"):
+            native = self.disk_preview_modes()["native_px"]
+            if preview_mode == "native":
+                width = output_width = native
+            elif preview_mode == "upscaled":
+                width, output_width = min(native, MAX_PREVIEW_PX), MAX_PREVIEW_PX
+            else:
+                width = output_width = min(output_width, native)
+        elif preview_mode == "hi":
+            hi_scale = DISK_HI_SCALES.get(output_width)
+            if hi_scale is None:
+                raise moonlib.MoonlibError("未知的 Hi 全月面档位。")
+            width = round(DISK_SCALE_KM / hi_scale)
+        elif preview_mode == "hi_custom" and uncapped:
+            # The dedicated Hi action requests the scale selected in simulation settings.
+            hi_scale = DISK_SCALE_KM / output_width
+            # The physical scale control rounds its finest preset to four decimals.
+            hi_scale = max(hi_scale, terrain_km_per_px())
+        transparent = _transparent_disk(request.get("large_export"))
+        hdr_request = {} if transparent else request.get("hdr") or {}
+        component = _component(request)
         settings = MoonRenderSettings(
             width=int(width),
             height=int(width),
@@ -2777,7 +2922,7 @@ class MoonService:
             ),
             sun_samples=_sun_samples(_light_option(request, "preview", "sun_samples")),
             tone="srgb",
-            keep_components=True,
+            keep_components=bool(hdr_request.get("on")) or component != "image",
             sky_ambient=_sky_ambient(_light_option(request, "preview", "sky_ambient")),
             roughness_deg=_roughness(_light_option(request, "preview", "roughness_deg")),
             surface_texture=_surface_texture(
@@ -2786,6 +2931,7 @@ class MoonService:
             terrain_denoise=_terrain_denoise(
                 _light_option(request, "preview", "terrain_denoise")
             ),
+            **_eclipse_photo_options(request, "preview"),
             **earth,
         )
         started = time.time()
@@ -2793,6 +2939,7 @@ class MoonService:
         # still marching -- the usual case after a page reload or a time switch
         # during a long close-up -- that frame is now stale, so stop it at its
         # next band instead of refusing the preview for the next ten minutes.
+        _check_disk_cancelled(cancel)
         if request.get("preempt") and self._animation_cancel is None:
             self._cancel_event.set()
         # The slot first, then a fresh cancel flag: whether the frame holding
@@ -2801,11 +2948,19 @@ class MoonService:
         # wait for the handover or refuse at once.
         with self._render_slot():
             with self._rendering() as frame_cancel:
+                should_cancel = _combined_cancel(frame_cancel, cancel)
+                _check_disk_cancelled(should_cancel)
+                terrain = (self._disk_hi_terrain(hi_scale, should_cancel)
+                           if hi_scale is not None else self.terrain())
+                _check_disk_cancelled(should_cancel)
                 render = moonlib.render_moon(
-                    view=view, settings=settings, terrain=self.terrain(),
-                    cancel=_combined_cancel(frame_cancel, cancel),
+                    view=render_view, settings=settings, terrain=terrain, cancel=should_cancel,
+                    keep_disk_alpha=transparent,
                 )
-        geometry = moonlib.view_summary(render.view)
+        _check_disk_cancelled(should_cancel)
+        geometry = moonlib.view_summary(view)
+        if render_view is not view:
+            geometry["render_sun"] = _render_sun(render_view)
         # The left-hand 月球信息 panel is about the real Moon in the observer's
         # sky even when the picture is the far side: rise/set/altitude have no
         # meaning for a virtual geocentric observer.  The picture's own
@@ -2828,8 +2983,9 @@ class MoonService:
         except Exception:  # pragma: no cover - a display nicety
             geometry["lunar"] = None
         geometry["render_seconds"] = time.time() - started
+        geometry["phase_events"] = _neighboring_phases(render.view.when_utc)
         geometry["disk_radius_fraction"] = 0.5 * settings.disk_fraction
-        geometry["image_width"] = int(width)
+        geometry["image_width"] = output_width
         geometry["bands"] = int(render.stats.get("bands", 1))
         geometry["band_workers"] = int(render.stats.get("band_workers", 1))
         # Whether skylight was on, and how much of the sky the shadowed pixels
@@ -2847,11 +3003,10 @@ class MoonService:
         # here, at the size the picture was rendered, because it is a statement
         # about the *scene*: the display image is a tone map of the same frame,
         # and only the renderer has both.
-        hdr_request = request.get("hdr") or {}
+        _check_disk_cancelled(should_cancel)
         if hdr_request.get("on"):
             stops = float(_f(hdr_request, "stops", 3.0))
             gamma = float(_f(hdr_request, "gamma", 1.0))
-            component = _component(request)
             # The pair must be built from the *same* picture the caller gets
             # back, exposure included: a component save is metered on its own
             # range, and pairing it with the whole frame's exposure would put
@@ -2859,17 +3014,36 @@ class MoonService:
             source = render if component == "image" else _ExposedRender(
                 _component_image(render, component),
                 _component_linear(render, component),
+                _component_eclipse_strength(render, component),
             )
             sdr, high = moonlib.sdr_hdr_pair(source, stops=stops)
+            _check_disk_cancelled(should_cancel)
             gains = moonlib.gain_map(sdr, high, stops=stops, gamma=gamma)
-            geometry["hdr"] = {
-                "gain": _data_url(encode_png(gains.data)),
-                "metadata": moonlib.gain_map_metadata(gains),
-                "width": int(width),
-                "height": int(width),
-                "stops": stops,
-            }
-        return _component_image(render, _component(request)), geometry
+            _check_disk_cancelled(should_cancel)
+            if isinstance(request.get("large_export"), dict):
+                geometry["export_gain"] = gains
+            else:
+                gain_data = gains.data
+                if output_width != width:
+                    gain_data = _resize_gain(gain_data, (output_width, output_width))
+                geometry["hdr"] = {
+                    "gain": _data_url(encode_png(gain_data)),
+                    "metadata": moonlib.gain_map_metadata(gains),
+                    "width": output_width,
+                    "height": output_width,
+                    "stops": stops,
+                }
+        image = _component_image(render, component)
+        if transparent or output_width != width:
+            from PIL import Image
+
+            image = _disk_pil_image(image, should_cancel)
+            if transparent:
+                image.putalpha(Image.fromarray(render.disk_alpha))
+            if output_width != width:
+                image = image.resize((output_width, output_width), Image.Resampling.LANCZOS)
+        _check_disk_cancelled(should_cancel)
+        return image, geometry
 
     # -- close-up -------------------------------------------------------
     def region(
@@ -2898,6 +3072,7 @@ class MoonService:
             when.get("at") or None, site, earth["earth_geometric_albedo"],
             viewpoint,
         )
+        view = _manual_light_view(view, request)
         train = parse_train(request)
         output = request.get("output") or {}
 
@@ -2928,6 +3103,7 @@ class MoonService:
             terrain_denoise=_terrain_denoise(
                 _light_option(request, "output", "terrain_denoise")
             ),
+            **_eclipse_photo_options(request, "output"),
             **earth,
         )
         started = time.time()
@@ -2938,53 +3114,41 @@ class MoonService:
         base_aspect = _f(selection, "aspect", 1.0)
         ellipse = bool(selection.get("ellipse"))
         corrected = bool(selection.get("corrected"))
-        ellipse_geometry = None
-        correction = None
-        # An ellipse is a *ground patch*: radius_on_the_Moon, not a sky angle.
-        # Its screen shape foreshortens near the limb, and its centre is kept
-        # on the cap where the whole patch is visible -- so it can touch the
-        # limb but never be cut by it.
-        if ellipse and corrected:
+        patch = None
+        if corrected and ellipse:
             radius_fraction = _opt_f(selection, "radius_fraction")
             if radius_fraction is None:
-                radius_fraction = fov / max(
-                    1e-9, 0.5 * float(view.angular_diameter_deg) * 3600.0
-                )
-            ellipse_geometry = moonlib.selection_ellipse_geometry(
-                view, lon, lat,
-                radius_fraction=radius_fraction,
-                aspect=base_aspect,
+                radius_fraction = fov / max(1e-9, 0.5 * float(view.angular_diameter_deg) * 3600.0)
+            patch = moonlib.selection_ellipse_geometry(
+                view, lon, lat, radius_fraction=radius_fraction, aspect=base_aspect,
                 rotation_deg=rotation,
-                terrain=self.terrain(),
             )
-            lon = ellipse_geometry.lon_deg
-            lat = ellipse_geometry.lat_deg
-            # The corrected frame is the ground patch itself; the renderer's
-            # sky frame has to be large enough to contain its long axis, not
-            # only the short one.  Otherwise the orthorectification has no
-            # source pixels beyond the sky footprint and clips the patch.
-            ground_half = max(
-                ellipse_geometry.ground_half_width_km,
-                ellipse_geometry.ground_half_height_km,
+            lon, lat = patch.lon_deg, patch.lat_deg
+        elif corrected:
+            patch = moonlib.selection_correction(
+                view, lon, lat, fov_radius_arcsec=fov, aspect=base_aspect,
+                rotation_deg=rotation, ground_box=_selection_ground_bounds(selection),
             )
-            fov = max(
-                fov,
-                math.degrees(math.atan(ground_half / max(view.distance_km, 1.0)))
-                * 3600.0 * 1.15,
-            )
-        # A corrected rectangle describes a different selection from an
-        # ellipse; the 3D endpoint still builds a round corrected tile from the
-        # same flags.
-        if corrected and not ellipse:
-            # The page's box is still the ordinary sky rectangle; the corrected
-            # frame is the smallest rectangle around its irregular preimage.
-            # Both the render and the mask are built from this one answer.
-            correction = moonlib.selection_correction(
-                view, lon, lat,
-                fov_radius_arcsec=fov, aspect=base_aspect,
-                rotation_deg=rotation, terrain=self.terrain(),
-            )
-            fov = correction.fov_radius_arcsec
+        ground = None
+        plate_scale = _opt_f(output, "arcsec_per_pixel")
+        if patch is not None:
+            ground = _corrected_ground_frame(patch, width, height, ellipse)
+            # Trace a source frame that contains the projected boundary. It can
+            # have a different aspect from the ground image the user receives.
+            scale = min(max(width, height), MAX_OUTPUT_PX)
+            aspect = max(1e-6, patch.aspect)
+            source_w = max(MIN_PX, math.ceil(scale * min(1.0, 1.0 / aspect)))
+            source_h = max(MIN_PX, math.ceil(scale * min(1.0, aspect)))
+            # Correct rounding on either source axis and leave room for bilinear sampling.
+            actual = source_h / source_w
+            fov = math.degrees(math.atan(
+                math.tan(math.radians(patch.fov_radius_arcsec / 3600.0))
+                * max(1.0, min(1.0, actual) / min(1.0, aspect),
+                      min(1.0, 1.0 / actual) / min(1.0, 1.0 / aspect))
+                * (1 + 4 / min(source_w, source_h))
+            )) * 3600.0
+            settings = replace(settings, width=source_w, height=source_h)
+            plate_scale = None
         with self._render_slot():
             with self._rendering() as frame_cancel:
                 render = moonlib.render_region(
@@ -2993,7 +3157,8 @@ class MoonService:
                     lat,
                     fov_radius_arcsec=fov,
                     rotation_deg=rotation,
-                    arcsec_per_pixel=_opt_f(output, "arcsec_per_pixel"),
+                    arcsec_per_pixel=plate_scale,
+                    reference_target=ground is not None,
                     settings=settings,
                     terrain=self.terrain(),
                     cancel=_combined_cancel(frame_cancel, cancel),
@@ -3009,57 +3174,50 @@ class MoonService:
             if render.earthshine is not None
             else None
         )
-        linear = sunlit if earthshine is None else sunlit + earthshine
         mask_fraction = None
-        ellipse_preview = ellipse
-        mask = None
-        if ellipse_geometry is not None:
-            # The corrected ellipse is a patch of ground projected onto the
-            # sky; mask that curve, the same one the page draws on the full
-            # disk and in the live close-up.
-            mask = _projected_ellipse_region_mask(
-                view, ellipse_geometry,
-                int(render.region.width), int(render.region.height),
-                float(render.region.target_elevation_km), self.terrain(),
+        orthorectified = ground is not None
+        if ground is not None:
+            source = region_frame(
+                view, lon, lat, render.region.span_km, render.region.width, render.region.height,
+                rotation_deg=rotation, target_elevation_km=render.region.target_elevation_km,
             )
-        elif ellipse_preview:
-            # Classic ellipse: the sky-plane shape, allowed to run over the
-            # limb exactly like an uncorrected square selection.
-            mask = _ellipse_region_mask(
-                int(render.region.width), int(render.region.height)
+            sunlit, earthshine, mask_fraction = _orthorectify_region(
+                sunlit, earthshine, source, ground, width, height,
             )
-        elif correction is not None:
-            # The camera covers the bounding sky box; the irregular selection
-            # is the only part that is processed.  Masking the *linear* frame,
-            # before it is cached, is what makes every later slider pass and
-            # every exported component agree about the black surround.
-            mask = _corrected_region_mask(
-                view, correction, lon, lat, rotation,
-                int(render.region.width), int(render.region.height),
-                float(render.region.target_elevation_km), self.terrain(),
-            )
-        if mask is not None:
+        elif ellipse:
+            mask = _ellipse_region_mask(render.region.width, render.region.height)
             mask_fraction = float(np.mean(mask))
             sunlit = _apply_region_mask(sunlit, mask)
             if earthshine is not None:
                 earthshine = _apply_region_mask(earthshine, mask)
-            linear = _apply_region_mask(linear, mask)
-        orthorectified = (
-            ellipse_geometry is not None
-            and bool(selection.get("ellipse"))
-            and bool(selection.get("corrected"))
-        )
-        if orthorectified:
-            sunlit = _orthorectify_ellipse(
-                sunlit, view, render.region, ellipse_geometry, rotation,
-                self.terrain(),
-            )
-            if earthshine is not None:
-                earthshine = _orthorectify_ellipse(
-                    earthshine, view, render.region, ellipse_geometry, rotation,
-                    self.terrain(),
-                )
-            linear = sunlit if earthshine is None else sunlit + earthshine
+        linear = sunlit if earthshine is None else sunlit + earthshine
+        region_context = render.region.to_dict()
+        region_context["render_sun"] = _render_sun(view)
+        effective_scale = float(render.stats["arcsec_per_pixel"])
+        if ground is not None:
+            effective_scale = ground["km_per_pixel"] * 206264.806 / render.region.distance_km
+            x0, x1, y0, y1 = ground["bounds_km"]
+            region_context.update({
+                "width": width, "height": height, "ground_projection": ground,
+                "span_km": ground["km_per_pixel"] * min(width, height),
+                "ground_sample_km": ground["km_per_pixel"],
+                "ground_width_km": x1 - x0, "ground_height_km": y1 - y0,
+                "ground_box_km": ground["bounds_km"],
+                "corrected_fov_radius_arcsec": patch.fov_radius_arcsec,
+                "corrected_aspect": (y1 - y0) / (x1 - x0),
+            })
+        region_context.update({
+            "rotation_deg": rotation,
+            "sub_observer_lon_deg": float(view.libration_lon_deg),
+            "sub_observer_lat_deg": float(view.libration_lat_deg),
+            "observer_distance_km": float(view.distance_km),
+            "angular_diameter_deg": float(view.angular_diameter_deg),
+            "viewpoint": view.viewpoint.value,
+            "corrected": corrected, "ellipse": ellipse, "ellipse_masked": ellipse,
+            "orthorectified": orthorectified,
+        })
+        if mask_fraction is not None:
+            region_context["mask_fraction"] = mask_fraction
 
         # The counter and the frame it names are written together: two requests
         # arriving at once must not be handed the same render_id, or the page
@@ -3074,80 +3232,29 @@ class MoonService:
             self._linear_view = view
             self._linear_terrain = getattr(render, "terrain", None)
             self._linear_meta = {
-                "arcsec_per_pixel": float(render.stats["arcsec_per_pixel"]),
+                "arcsec_per_pixel": effective_scale,
                 "render_seconds": time.time() - started,
                 "exposure_scale": exposure,
                 "rotation_deg": float(render.stats.get("rotation_deg") or 0.0),
+                "eclipse_hdr_strength": float(render.stats.get("eclipse_hdr_strength", 0.0)),
             }
-            # Kept so that /api/process can describe the frame as fully as
-            # /api/region does; the page reads the same fields from both.
-            region_context = render.region.to_dict()
-            # The camera's roll and the observer's direction, for the page's
-            # pointer readout.  The disk preview may already be showing a
-            # different instant by the time a close-up is on screen, so the
-            # close-up has to carry its own geometry rather than borrow it.
-            region_context.update({
-                "rotation_deg": float(render.stats.get("rotation_deg") or 0.0),
-                "sub_observer_lon_deg": float(view.libration_lon_deg),
-                "sub_observer_lat_deg": float(view.libration_lat_deg),
-                "observer_distance_km": float(view.distance_km),
-                "angular_diameter_deg": float(view.angular_diameter_deg),
-                "viewpoint": view.viewpoint.value,
-                "corrected": bool(corrected),
-                "ellipse": bool(selection.get("ellipse")),
-                "ellipse_masked": bool(ellipse_preview),
-                "orthorectified": bool(orthorectified),
-            })
-            if correction is not None:
-                region_context.update({
-                    "corrected_fov_radius_arcsec": float(correction.fov_radius_arcsec),
-                    "corrected_aspect": float(correction.aspect),
-                    "ground_width_km": float(correction.ground_width_km),
-                    "ground_height_km": float(correction.ground_height_km),
-                })
-            if mask_fraction is not None:
-                region_context["mask_fraction"] = float(mask_fraction)
             self._linear_context = {
                 "region": region_context,
                 "train": train.to_dict(),
             }
         component = _component(request)
         body = {
-            "region": render.region.to_dict(),
+            "region": {
+                **region_context,
+                "render_seconds": time.time() - started,
+                "bands": int(render.stats.get("bands", 1)),
+                "band_workers": int(render.stats.get("band_workers", 1)),
+            },
             "train": train.to_dict(),
             "render_seconds": time.time() - started,
             "earthshine": _earthshine_stats(render.stats),
             "component": component,
         }
-        body["region"]["render_seconds"] = time.time() - started
-        body["region"]["corrected"] = bool(corrected)
-        body["region"]["ellipse"] = bool(selection.get("ellipse"))
-        body["region"]["ellipse_masked"] = bool(ellipse_preview)
-        body["region"]["orthorectified"] = bool(orthorectified)
-        if mask_fraction is not None:
-            body["region"]["mask_fraction"] = float(mask_fraction)
-        if correction is not None:
-            body["region"].update({
-                "corrected_fov_radius_arcsec": float(correction.fov_radius_arcsec),
-                "corrected_aspect": float(correction.aspect),
-                "ground_width_km": float(correction.ground_width_km),
-                "ground_height_km": float(correction.ground_height_km),
-                "ground_box_km": list(correction.ground_box),
-            })
-        # Reported the way the disk render reports it, so the pane that says how
-        # the frame was produced reads the same fields from both endpoints.
-        body["region"]["bands"] = int(render.stats.get("bands", 1))
-        body["region"]["band_workers"] = int(render.stats.get("band_workers", 1))
-        # The camera's roll: the page needs it to turn a pointer position back
-        # into the selenographic coordinates the frame was aimed at.
-        body["region"]["rotation_deg"] = float(
-            render.stats.get("rotation_deg") or 0.0
-        )
-        body["region"]["sub_observer_lon_deg"] = float(view.libration_lon_deg)
-        body["region"]["sub_observer_lat_deg"] = float(view.libration_lat_deg)
-        body["region"]["observer_distance_km"] = float(view.distance_km)
-        body["region"]["angular_diameter_deg"] = float(view.angular_diameter_deg)
-        body["region"]["viewpoint"] = view.viewpoint.value
         # The page shows two pictures of the same frame: what the geometry
         # produced, and what the processing made of it.  Both come from the one
         # cached array, so producing them together costs one extra tone map --
@@ -3193,12 +3300,17 @@ class MoonService:
         """
         return dict(IDENTITY_PROCESSING)
 
-    def _mesh_tile(self, request: Dict[str, Any]):
+    def _mesh_tile(self, request: Dict[str, Any], *, textured: bool = False):
         """Build the TerrainTile a mesh request describes.
 
         Kept separate from the JSON and file responses so both export paths
         share exactly the same selection, projection and DEM-window decisions.
         """
+        options = request.get("mesh") or {}
+        if options.get("source") == "photo":
+            if not textured:
+                raise moonlib.MoonlibError("实拍纹理支持 GLB 和 Blender 场景。")
+            return self._photo_mesh_tile(request, options), options
         when = request.get("when") or {}
         selection = request.get("selection") or {}
         if not selection:
@@ -3208,21 +3320,9 @@ class MoonService:
         view = self.view(
             when.get("at") or None, site, viewpoint=viewpoint
         )
-        options = request.get("mesh") or {}
         corrected = bool(selection.get("corrected"))
         round_base = bool(selection.get("ellipse"))
-        ground_box = selection.get("ground_box")
-        if ground_box is not None:
-            try:
-                ground_box = tuple(float(value) for value in ground_box)
-            except (TypeError, ValueError) as error:
-                raise moonlib.MoonlibError(
-                    "ground_box must be four numbers: x0, x1, y0, y1."
-                ) from error
-            if len(ground_box) != 4 or not all(np.isfinite(ground_box)):
-                raise moonlib.MoonlibError(
-                    "ground_box must be four finite numbers: x0, x1, y0, y1."
-                )
+        ground_box = _selection_ground_bounds(selection)
         projection = bool(options.get("projection", True))
         # The page sends a valid fallback number in `resolution` as well as
         # `resolution_mode`: an older server that does not know the auto mode
@@ -3248,6 +3348,10 @@ class MoonService:
             round_base=round_base,
             ground_box=ground_box,
         )
+        if textured:
+            photo = _model_photo(request)
+            if photo is not None:
+                arguments["texture_sampler"] = partial(model_texture, *photo)
         lon = _f(selection, "lon", 0.0)
         lat = _f(selection, "lat", 0.0)
         try:
@@ -3264,6 +3368,101 @@ class MoonService:
             options = dict(options)
             options["limb_fallback"] = True
         return tile, options
+
+    def _photo_mesh_tile(self, request: Dict[str, Any], options: Dict[str, Any]):
+        """Cut a terrain model from the photo footprint and its calibrated view."""
+        step = _opt_f(options, "km_per_sample")
+        if step is None or step <= 0.0:
+            raise moonlib.MoonlibError("物理分辨率须为正数。")
+        photo = _model_photo(request)
+        if photo is None:
+            raise moonlib.MoonlibError("请导入原照片和 MoonLabeler 校准配置。")
+        project, pixels = photo
+        geometry = project["geometry"]
+        try:
+            utc = moonlib.as_utc(str(project.get("utc") or geometry.get("utc") or ""))
+        except moonlib.MoonlibError as error:
+            raise moonlib.MoonlibError("校准配置缺少有效的拍摄时间。") from error
+        points, full_disk = photo_footprint(project)
+        sun = np.asarray(geometry["sun"], dtype=float)
+        norm = np.linalg.norm(sun)
+        if not math.isfinite(norm) or norm <= 0.0:
+            raise moonlib.MoonlibError("校准配置的太阳方向无效。")
+        sun /= norm
+        observer = np.asarray(geometry["observer"], dtype=float)
+        observer /= np.linalg.norm(observer)
+        distance = float(geometry["distance_km"])
+        view = SimpleNamespace(observer_direction=observer, distance_km=distance)
+        # Respect the calibrated image's horizontal direction, including roll.
+        affine = np.asarray(project["matrix"], dtype=float)[:, :2]
+        horizontal = np.linalg.solve(affine, [1.0, 0.0])
+        right = horizontal[0] * np.asarray(geometry["right"], dtype=float)
+        right -= horizontal[1] * np.asarray(geometry["north"], dtype=float)
+
+        def frame(direction):
+            centre = vector_to_spherical(direction)
+            lon, lat = centre.lon_deg, centre.lat_deg
+            camera = _region_camera(view, lon, lat, None)
+            roll = math.degrees(math.atan2(right @ camera["up"], right @ camera["right"]))
+            _, _, up, ground_right, ground_up = _selection_ground_frame(camera, lon, lat, roll)
+            return lon, lat, camera, roll, up, ground_right, ground_up
+
+        disk_grid = full_disk
+        lon, lat, camera, roll, up, ground_right, ground_up = frame(
+            observer if disk_grid else points.mean(axis=0))
+        reference = PROFILE_RADIUS_KM
+        radius_fraction = math.sqrt(1.0 - (reference / distance) ** 2) * (1.0 - 1e-8)
+        bounds = None
+        if not disk_grid:
+            x = reference * np.einsum("ni,i->n", points, ground_right)
+            y = reference * np.einsum("ni,i->n", points, ground_up)
+            width, height = float(np.ptp(x)), float(np.ptp(y))
+            if min(width, height) <= 0.0:
+                raise moonlib.MoonlibError("照片没有可测量的月面覆盖范围。")
+            # Sample past the estimated footprint to leave space for lens
+            # curvature and relief before clipping at the calibrated borders.
+            pad = max(width, height) / 32.0
+            configured_surface = project.get("projection_surface")
+            refinement = (project.get("automatic_recognition") or {}).get("refinement") or {}
+            if configured_surface == "terrain" or (
+                configured_surface is None and refinement.get("relief_aware") is True
+            ):
+                # Allow for relief moving the projected position sideways.
+                pad += 16.0 * float(np.linalg.norm(np.cross(up, observer)))
+            bounds = (float(x.min() - pad), float(x.max() + pad),
+                      float(y.min() - pad), float(y.max() + pad))
+            width, height = width + 2 * pad, height + 2 * pad
+            corner = math.hypot(max(abs(bounds[0]), abs(bounds[1])),
+                                max(abs(bounds[2]), abs(bounds[3])))
+            disk_grid = corner >= reference or np.any(np.einsum("ni,i->n", points, up) <= 0)
+            if disk_grid:
+                # The sub-observer tangent disk covers the whole visible
+                # hemisphere without clamping the ground grid's corners.
+                lon, lat, camera, roll, up, ground_right, ground_up = frame(observer)
+                bounds = None
+        if disk_grid:
+            width = height = 2.0 * reference * radius_fraction
+        span = max(width, height)
+        intervals = span / step
+        capped = intervals > MAX_TILE_RESOLUTION - 1
+        samples = MAX_TILE_RESOLUTION if capped else max(3, math.ceil(intervals) + 1)
+        fov = math.degrees(math.atan2(min(width, height) / 2.0, camera["distance"])) * 3600.0
+        tile = moonlib.selection_tile(
+            view, lon, lat, terrain=self.terrain(),
+            fov_radius_arcsec=max(0.5, min(3600.0, fov)), rotation_deg=roll,
+            corrected=True, ground_box=bounds, round_base=disk_grid,
+            radius_fraction=radius_fraction if disk_grid else None,
+            resolution=samples, finish_tile=partial(clip_photo_tile, project, pixels),
+        )
+        info = dict(tile.info,
+                    photo_utc=utc.isoformat(), requested_km_per_sample=step,
+                    resolution_capped=capped, round_base=full_disk,
+                    shape="circle" if full_disk else "photo",
+                    diameter_km=tile.info["diameter_km"] if full_disk else None,
+                    photo_solar_altitude_deg=math.degrees(math.asin(np.clip(sun @ up, -1.0, 1.0))),
+                    photo_solar_azimuth_deg=math.degrees(
+                        math.atan2(sun @ ground_right, sun @ ground_up)) % 360.0)
+        return replace(tile, info=info)
 
     def mesh(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """Cut the current selection into a printable STL and return it.
@@ -3282,9 +3481,9 @@ class MoonService:
 
     def mesh_file(self, request: Dict[str, Any]):
         """The finished model as binary: STL, or a textured GLB for Blender."""
-        tile, options = self._mesh_tile(request)
-        model_format = str(options.get("format") or "stl").strip().lower()
+        model_format = str((request.get("mesh") or {}).get("format") or "stl").strip().lower()
         if model_format in ("glb", "gltf", "gltf-binary", "model/gltf-binary"):
+            tile, _ = self._mesh_tile(request, textured=True)
             data = tile.glb_bytes()
             info = tile.as_dict()
             info.update({"format": "glb", "units": "m"})
@@ -3294,6 +3493,7 @@ class MoonService:
                 "mesh.format must be 'stl' or 'glb' "
                 f"(got {model_format!r})."
             )
+        tile, _ = self._mesh_tile(request)
         data = tile.stl_bytes()
         info = tile.as_dict()
         info.update({"format": "stl", "units": "mm"})
@@ -3314,7 +3514,7 @@ class MoonService:
                     "未找到 Blender。安装 Blender，或用 MOONLIB_BLENDER "
                     "环境变量指定可执行文件。"
                 )
-            tile, options = self._mesh_tile(request)
+            tile, options = self._mesh_tile(request, textured=True)
             info = tile.as_dict()
             blend_light = str(options.get("blend_light") or "phase").strip().lower()
             if blend_light not in ("low", "phase"):
@@ -3329,17 +3529,23 @@ class MoonService:
             solar_az = 250.0
             solar_illuminated = False
             solar_when = str(at or "当前")
-            try:
-                row = moonlib.lunar_surface_solar(lon, lat, at)
+            if info.get("photo_utc"):
                 has_solar = True
-                solar_alt = float(row.altitude_deg)
-                solar_az = float(row.azimuth_deg)
-                solar_illuminated = bool(row.illuminated)
-                solar_when = row.when_utc.isoformat()
-            except Exception:
-                # A preview is still useful if the ephemeris is unavailable;
-                # the Sun then falls back to the fixed studio direction.
-                has_solar = False
+                solar_alt = info["photo_solar_altitude_deg"]
+                solar_az = info["photo_solar_azimuth_deg"]
+                solar_illuminated = solar_alt > 0.0
+                solar_when = info["photo_utc"]
+            else:
+                try:
+                    row = moonlib.lunar_surface_solar(lon, lat, at)
+                    has_solar = True
+                    solar_alt = float(row.altitude_deg)
+                    solar_az = float(row.azimuth_deg)
+                    solar_illuminated = bool(row.illuminated)
+                    solar_when = row.when_utc.isoformat()
+                except Exception:
+                    # Keep the studio view when ephemeris is unavailable.
+                    has_solar = False
             solar_line = (
                 f"高度 {solar_alt:.2f}°，方位 {solar_az:.2f}°"
                 if has_solar else "未计算（使用默认方向）"
@@ -3608,6 +3814,8 @@ class MoonService:
             None,
             train,
             exposure_scale=component_exposure,
+            eclipse_hdr_strength=(0.0 if component == "earthshine"
+                                  else float(meta.get("eclipse_hdr_strength", 0.0))),
             arcsec_per_pixel=arcsec_per_pixel,
             seeing_fwhm_arcsec=_f(atmosphere, "seeing", 0.8),
             frame_selection_gain=_f(atmosphere, "frame_selection_gain", 1.0),
@@ -3713,9 +3921,96 @@ class MoonService:
         }
 
     def _clair_specs(self):
-        if self._clair_specs_cache is None:
-            self._clair_specs_cache = load_clair_obscur(self._clair_user_path)
-        return self._clair_specs_cache
+        with self._clair_lock:
+            if self._clair_specs_cache is None:
+                self._clair_specs_cache = load_clair_obscur(
+                    self._clair_user_path, builtin_path=self._clair_builtin_path)
+            return self._clair_specs_cache
+
+    def _clair_revision(self) -> str:
+        try:
+            data = self._clair_user_path.read_bytes()
+        except FileNotFoundError:
+            data = b""
+        return hashlib.sha256(data).hexdigest()
+
+    def clair_editor(self) -> Dict[str, Any]:
+        with self._clair_lock:
+            before = self._clair_revision()
+            rows = clair_rows(self._clair_builtin_path, self._clair_user_path, strict=True)
+            if before != self._clair_revision():
+                raise moonlib.MoonlibError("事件文件刚刚被修改，请刷新后重试。")
+            return {"columns": CLAIR_COLUMNS, "rows": rows, "revision": before}
+
+    def _save_clair_rows(self, rows: Any) -> None:
+        if not isinstance(rows, list):
+            raise moonlib.MoonlibError("事件表格格式无效。")
+        originals = {
+            spec_key(values["事件"]): {column: values[column] for column in CLAIR_COLUMNS}
+            for values in read_clair_rows(self._clair_builtin_path, strict=True)
+            if values["事件"].strip()
+        }
+        native_titles = set(originals)
+        titles = set()
+        seen_originals = set()
+        saved = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("values"), dict):
+                raise moonlib.MoonlibError("事件表格格式无效。")
+            original = str(row.get("original") or "")
+            values = {}
+            for column in CLAIR_COLUMNS:
+                value = row["values"].get(column)
+                values[column] = "" if value is None else str(value)
+            if original:
+                if original not in originals or original in seen_originals:
+                    raise moonlib.MoonlibError("原生事件标识无效，请刷新后重试。")
+                seen_originals.add(original)
+            elif not any(value.strip() for value in values.values()):
+                continue
+            title = values["事件"].strip()
+            if title:
+                key = spec_key(title)
+                if key in titles or (key in native_titles and key != original):
+                    raise moonlib.MoonlibError(f"事件名称重复：{title}。")
+                titles.add(key)
+            if not original or values != originals[original]:
+                saved.append({**values, ORIGINAL_COLUMN: original or "custom"})
+
+        path = self._clair_user_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False
+            ) as handle:
+                temporary = Path(handle.name)
+                writer = csv.DictWriter(handle, fieldnames=(*CLAIR_COLUMNS, ORIGINAL_COLUMN))
+                writer.writeheader()
+                writer.writerows(saved)
+            temporary.replace(path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def update_clair_editor(self, request: Dict[str, Any]) -> Dict[str, Any]:
+        action = request.get("action")
+        with self._clair_lock:
+            if action != "refresh":
+                current = self.clair_editor()
+                if request.get("revision") != current["revision"]:
+                    raise moonlib.MoonlibError("事件文件已更新，请刷新后重试。")
+                if action == "save":
+                    rows = request.get("rows")
+                elif action == "restore":
+                    rows = [row for row in current["rows"] if not row["original"]]
+                elif action == "clear_custom":
+                    rows = [row for row in current["rows"] if row["original"]]
+                else:
+                    raise moonlib.MoonlibError("未知的编辑操作。")
+                self._save_clair_rows(rows)
+            self._clair_specs_cache = None
+            return {**self.clair_editor(), "catalogue": self.clair_obscur_catalogue()}
 
     def clair_obscur_catalogue(self) -> Dict[str, Any]:
         """The editable event list, sorted by its reference colongitude."""
@@ -3732,6 +4027,7 @@ class MoonService:
                     "label": display_label(spec),
                     "colongitude_deg": spec.sort_colongitude,
                     "anchored": spec.anchored,
+                    "anchor": {"lon": spec.lon, "lat": spec.lat} if spec.anchored else None,
                     "colongitude_only": spec.colongitude_only,
                     "incomplete": spec.incomplete,
                     "direction": spec.direction,
@@ -3742,8 +4038,9 @@ class MoonService:
         }
 
     def refresh_clair_obscur(self) -> Dict[str, Any]:
-        self._clair_specs_cache = None
-        return self.clair_obscur_catalogue()
+        with self._clair_lock:
+            self._clair_specs_cache = None
+            return self.clair_obscur_catalogue()
 
     def events(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """Forecast the events of one kind inside one time range.
@@ -3752,8 +4049,10 @@ class MoonService:
         single-choice), and the highest-moon searches are the expensive part.
         """
         when = request.get("when") or {}
-        site = parse_observer(when)
         kind = str(request.get("kind") or "full_moon")
+        if kind == "today":
+            return self.today_events(request)
+        site = parse_observer(when)
         start = str(request.get("start") or "")
         end = str(request.get("end") or "")
         if not start or not end:
@@ -3783,6 +4082,86 @@ class MoonService:
             "observer": {"lat": site.lat, "lon": site.lon},
             "events": [event.to_dict() for event in found],
         }
+
+    def today_events(self, request: Dict[str, Any], *, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """Visible recommendations for the selected local civil day."""
+        offset = max(-23.0, min(23.0, _finite(_tz_offset(request), 8.0)))
+        zone = timezone(timedelta(hours=offset))
+        selected = (request.get("when") or {}).get("at")
+        instant = moonlib.as_utc(selected) if selected else (now or datetime.now(timezone.utc))
+        local = instant.astimezone(zone)
+        start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = start + timedelta(days=1)
+        site = parse_observer(request.get("when") or {}).with_timezone(zone)
+        prior, later = start - timedelta(hours=12), end + timedelta(hours=12)
+        kinds = (
+            "new_moon", "first_quarter", "full_moon", "last_quarter", "supermoon",
+            "lunar_eclipse", "planet_conjunction", "planet_occultation", "cheshire_moon",
+        )
+        events = moonlib.moon_events(site, prior, later, kinds=kinds)
+        if any(event.kind in kinds[:4] for event in events):
+            year_start = start.replace(month=1, day=1)
+            year_end = year_start.replace(year=year_start.year + 1)
+            events.extend(moonlib.moon_events(site, year_start, year_end, kinds=["annual_extremes"]))
+        specs = self._clair_specs()
+        widest = max(((spec.colong_end - spec.colong_start) % 360
+                      for spec in specs if spec.colongitude_only), default=0.0)
+        # Anchored scans allow windows of up to two days. A colongitude-only
+        # window can be longer. Allow for a slow advance of 10° per day.
+        padding = timedelta(days=max(2, widest / 10 + 1))
+        clair_window = moonlib.as_time_range((start - padding, end + padding))
+        events.extend(clair_obscur_events(site, clair_window, specs=specs))
+        for item in self.crescents({
+            "when": request.get("when") or {}, "start": start.isoformat(),
+            "end": end.isoformat(), "limit": 50,
+        }, observer=site)["items"]:
+            events.append(MoonEvent(
+                kind="crescent", title="极低照明度", when_utc=moonlib.as_utc(item["best_utc"]),
+                altitude_deg=item["moon_elevation_deg"], detail=item["night"],
+                observable=item["moon_elevation_deg"] > 0.0,
+                window_start_utc=moonlib.as_utc(item["window_start_utc"]),
+                window_end_utc=moonlib.as_utc(item["window_end_utc"]),
+                metrics={**item["metrics"], "daylight": item["sun_elevation_deg"] > 0,
+                         "sun_altitude_deg": item["sun_elevation_deg"]},
+            ))
+
+        rows = []
+        for event in sorted(events, key=lambda row: row.when_utc):
+            if event.kind == "new_moon" or (event.kind == "annual_extremes" and "朔月" in event.title):
+                continue
+            if event.observable and start <= event.when_utc < end:
+                rows.append(event.to_dict())
+                continue
+            # Effects and occultations can remain observable after their best
+            # instant, including when their window crosses local midnight.
+            if not (event.kind.startswith("clair:") or event.kind == "planet_occultation"):
+                continue
+            if event.window_start_utc is None or event.window_end_utc is None:
+                continue
+            lo = max(start, event.window_start_utc)
+            hi = min(end, event.window_end_utc)
+            if hi <= lo:
+                continue
+            planet = event.metrics.get("planet")
+            samples = [lo + (hi - lo) * index / 24 for index in range(24)]
+            visible = []
+            for at in samples:
+                et = moonlib.to_et(at)
+                altitude = moonlib.az_el("MOON", et, site).elevation_deg
+                if altitude > 0 and (planet not in DAYLIGHT_INVISIBLE_PLANETS
+                                    or moonlib.az_el("SUN", et, site).elevation_deg <= 0):
+                    visible.append((altitude, at))
+            if visible:
+                altitude, at = max(visible)
+                et = moonlib.to_et(at)
+                metrics = {**event.metrics, **event_metrics(site, et)}
+                sun = moonlib.az_el("SUN", et, site).elevation_deg
+                metrics.update(sun_altitude_deg=sun, daylight=sun > 0)
+                rows.append(replace(event, when_utc=at, altitude_deg=altitude,
+                                    observable=True, metrics=metrics).to_dict())
+        rows.sort(key=lambda row: row["when_utc"])
+        return {"kind": "today", "date": start.date().isoformat(),
+                "start": start.isoformat(), "end": end.isoformat(), "events": rows}
 
     def birthday_moon(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """Similar Moon phases around one instant, within a libration error.
@@ -3856,7 +4235,8 @@ class MoonService:
             "results": results,
         }
 
-    def crescents(self, request: Dict[str, Any]) -> Dict[str, Any]:
+    def crescents(self, request: Dict[str, Any], *,
+                  observer: Optional[moonlib.Observer] = None) -> Dict[str, Any]:
         """"极低照明度": the thinnest crescent sessions of a period.
 
         The library already knows when a crescent is observable; this reports
@@ -3866,14 +4246,14 @@ class MoonService:
         the best moment, and the range of the session it belongs to.
         """
         when = request.get("when") or {}
-        site = parse_observer(when)
+        site = observer or parse_observer(when)
         start = str(request.get("start") or "")
         end = str(request.get("end") or "")
         if not start or not end:
             raise moonlib.MoonlibError("极低照明度需要开始与结束时间。")
-        limit = int(_f(request, "limit", 15))
-        if not 1 <= limit <= 15:
-            raise moonlib.MoonlibError(f"最多显示 15 条（收到 {limit}）。")
+        limit = int(_f(request, "limit", 50))
+        if not 1 <= limit <= 50:
+            raise moonlib.MoonlibError(f"最多显示 50 条（收到 {limit}）。")
         nights = str(request.get("nights") or "both")
         rows = moonlib.extreme_crescents(
             site, (start, end), nights=nights, days_around_new_moon=1, limit=limit
@@ -4129,6 +4509,7 @@ class MoonService:
             terrain_denoise=_terrain_denoise(
                 _light_option(request, "output", "terrain_denoise")
             ),
+            **_eclipse_photo_options(request, "output"),
             **earth,
         )
         # The file's size is a separate question from the render's: frames can
@@ -4147,6 +4528,22 @@ class MoonService:
         if smooth_px < 0.0:
             raise moonlib.MoonlibError("动画的平滑半径不能是负数。")
         timestamp = _animation_timestamp(request.get("timestamp"))
+        origin = request.get("observer_origin", "topocentric")
+        if origin not in ("topocentric", "geocentric"):
+            raise moonlib.MoonlibError("动画视点须为站心或地心。")
+        geometry_options = {
+            "geocentric": origin == "geocentric",
+            "apparent_size": bool(request.get("apparent_size")),
+        }
+        frames_request = request.get("save_frames")
+        saved_frames = None
+        if frames_request is not None:
+            if not isinstance(frames_request, dict):
+                raise moonlib.MoonlibError("原始单帧的设置格式无效。")
+            saved_frames = {
+                "timestamp": _animation_timestamp(frames_request.get("timestamp")),
+                "annotations": _animation_annotations(frames_request.get("annotations")),
+            }
         hdr = request.get("hdr") or {}
         fps = _f(request, "fps", 12.0)
         if not fps > 0.0:
@@ -4175,7 +4572,7 @@ class MoonService:
             return self._animation_preview(
                 site, start, end, step, settings, region, train, atmosphere,
                 processing, smooth_px, timestamp, annotations, scale_to,
-                viewpoint,
+                viewpoint, **geometry_options,
             )
 
         # The cancel flag is made *here*, before the thread exists: 终止 pressed
@@ -4214,6 +4611,7 @@ class MoonService:
                       bool(hdr.get("on")), float(_f(hdr, "stops", 3.0)),
                       region, cancel, finish, scale_to, train, atmosphere,
                       processing, smooth_px, timestamp, annotations, viewpoint),
+                kwargs={**geometry_options, "saved_frames": saved_frames},
                 daemon=True,
             )
             thread.start()
@@ -4231,6 +4629,7 @@ class MoonService:
         processing: Dict[str, Any], smooth_px: float,
         timestamp: Optional[Dict[str, Any]], annotations: Dict[str, Any],
         scale_to: Optional[Any], viewpoint: str = "earth",
+        *, geocentric: bool = False, apparent_size: bool = False,
     ) -> Dict[str, Any]:
         """The run's first frame, finished exactly the way the file's would be.
 
@@ -4247,6 +4646,7 @@ class MoonService:
         frames = moonlib.animation_frames(
             site, start, end, step, settings=settings, region=region,
             terrain=self.terrain(), graceful=True, viewpoint=viewpoint,
+            geocentric=geocentric, apparent_size=apparent_size,
         )
         with self._render_slot():
             frame = next(iter(frames))
@@ -4300,7 +4700,9 @@ class MoonService:
         dropped = finished[:-ANIMATION_KEEP] if len(finished) > ANIMATION_KEEP else []
         for job in dropped:
             path = job.get("path")
-            if path:
+            if job.get("archive"):
+                shutil.rmtree(Path(job["archive"]).parent, ignore_errors=True)
+            elif path:
                 try:
                     Path(path).unlink()
                 except OSError:  # pragma: no cover - already gone
@@ -4317,14 +4719,23 @@ class MoonService:
                        smooth_px: float = 0.0,
                        timestamp: Optional[Dict[str, Any]] = None,
                        annotations: Optional[Dict[str, Any]] = None,
-                       viewpoint: str = "earth") -> None:
+                       viewpoint: str = "earth", *, geocentric: bool = False,
+                       apparent_size: bool = False,
+                       saved_frames: Optional[Dict[str, Any]] = None) -> None:
         """Render every frame and encode them, off the request thread.
 
         Owns the render slot and the cancel flag that :meth:`animation` took
         before it started this thread, and gives both back when it is done.
         """
-        path = self._animation_dir() / f"moon-{job_id}.mp4"
+        directory = None
+        path = None
+        archive = None
         try:
+            output_dir = self._animation_dir()
+            if saved_frames is not None:
+                directory = Path(tempfile.mkdtemp(prefix=f"moon-{job_id}-", dir=output_dir))
+                output_dir = directory
+            path = output_dir / f"moon-animation-{job_id}.mp4"
             frames = moonlib.animation_frames(
                 site, start, end, step, settings=settings, region=region,
                 terrain=self.terrain(),
@@ -4334,7 +4745,7 @@ class MoonService:
                 cancel=lambda: bool(cancel.is_set() or finish.is_set()),
                 graceful=True,
                 render_cancel=cancel.is_set,
-                viewpoint=viewpoint,
+                viewpoint=viewpoint, geocentric=geocentric, apparent_size=apparent_size,
             )
 
             processor = (
@@ -4347,8 +4758,23 @@ class MoonService:
                 if annotations and annotations.get("on") else None
             )
 
+            from moonlib.anim import finish_frame
+
+            frame_painter = None
+            if saved_frames is not None and saved_frames["annotations"]["on"]:
+                frame_painter = _AnimationLabelPainter(
+                    self, saved_frames["annotations"], settings, region, None,
+                )
+
             def counted():
-                for frame in frames:
+                for index, frame in enumerate(frames, start=1):
+                    if directory is not None:
+                        pixels = finish_frame(frame, annotate=frame_painter,
+                                              timestamp=saved_frames["timestamp"])
+                        image = np.asarray(pixels)
+                        if image.dtype == np.uint8:
+                            image = image.astype(np.float32) / 255.0
+                        (directory / f"frame-{index:05d}.png").write_bytes(encode_png(image))
                     with self._animation_lock:
                         job = self._animations.get(job_id)
                         if job is not None:
@@ -4375,6 +4801,14 @@ class MoonService:
                                            stops=hdr_stops, scale_to=scale_to,
                                            smooth_px=smooth_px, timestamp=timestamp,
                                            annotate=painter)
+            if directory is not None and not cancel.is_set():
+                archive = directory / f"moon-animation-{job_id}.zip"
+                with zipfile.ZipFile(archive, "w") as bundle:
+                    bundle.write(path, path.name)
+                    for still in sorted(directory.glob("frame-*.png")):
+                        if cancel.is_set():
+                            break
+                        bundle.write(still, still.name)
             if cancel.is_set():
                 # 终止 arrived while the encoder was finishing: the file it just
                 # wrote is not what the reader asked for.
@@ -4396,13 +4830,15 @@ class MoonService:
                         state="done", progress=1.0,
                         message="已保存已生成的帧" if partial else "完成",
                         partial=partial,
-                        path=str(path), seconds=float(info.get("seconds", 0.0)),
+                        path=str(path), archive=str(archive) if archive else None,
+                        seconds=float(info.get("seconds", 0.0)),
                         bytes=int(path.stat().st_size) if path.is_file() else 0,
                     )
         except moonlib.MoonlibError as error:
             cancelled = "cancel" in str(error).lower()
             try:
-                path.unlink()
+                if path is not None:
+                    path.unlink()
             except OSError:  # pragma: no cover - nothing was written
                 pass
             with self._animation_lock:
@@ -4420,8 +4856,12 @@ class MoonService:
                     job.update(state="failed", message=str(error), error=str(error))
         finally:
             with self._animation_lock:
+                job = self._animations.get(job_id)
+                keep_output = job is not None and job["state"] == "done"
                 if self._animation_cancel is cancel:
                     self._animation_cancel = None
+            if directory is not None and not keep_output:
+                shutil.rmtree(directory, ignore_errors=True)
             self._render_lock.release()
 
     def animation_status(self, job_id: str) -> Dict[str, Any]:
@@ -4432,6 +4872,9 @@ class MoonService:
             payload = dict(job)
         payload["url"] = f"/api/animation/{job_id}/file" if payload["state"] == "done" else None
         payload.pop("path", None)
+        archive = payload.pop("archive", None)
+        payload["frames_url"] = (f"/api/animation/{job_id}/frames"
+                                 if payload["state"] == "done" and archive else None)
         # A threading.Event is not JSON, and the page has no use for it.
         payload.pop("finish", None)
         return payload
@@ -4459,12 +4902,13 @@ class MoonService:
             job["message"] = "正在保存已生成的帧"
         return {"id": job_id, "state": "running", "saving": True}
 
-    def animation_file(self, job_id: str) -> Path:
+    def animation_file(self, job_id: str, *, archive: bool = False) -> Path:
+        key = "archive" if archive else "path"
         with self._animation_lock:
             job = self._animations.get(job_id)
-            if job is None or job["state"] != "done" or not job.get("path"):
-                raise moonlib.MoonlibError(f"动画 {job_id} 还没有准备好。")
-            path = Path(job["path"])
+            if job is None or job["state"] != "done" or not job.get(key):
+                raise moonlib.MoonlibError(f"动画 {job_id} 的文件尚未准备好。")
+            path = Path(job[key])
         if not path.is_file():  # pragma: no cover - purged under our feet
             raise moonlib.MoonlibError(f"动画 {job_id} 的文件已经不在了。")
         return path
@@ -4556,6 +5000,15 @@ class MoonService:
                 focus = None
         else:
             focus = None
+        diameters = request.get("terminator_diameters")
+        if diameters is not None:
+            try:
+                low, high = map(float, diameters)
+            except (TypeError, ValueError) as error:
+                raise moonlib.MoonlibError("阴影带地貌需要最小及最大直径。") from error
+            if not 0 <= low <= high < math.inf:
+                raise moonlib.MoonlibError("阴影带地貌直径范围无效。")
+            diameters = (low, high)
         options = {
             "max_labels": max(0, int(_f(request, "labels", DEFAULT_LABELS))),
             "min_radius_px": max(0.0, _f(request, "min_radius_px", DEFAULT_MIN_RADIUS_PX)),
@@ -4576,6 +5029,7 @@ class MoonService:
             "focus": focus,
             "related": related or None,
             "lunar100": bool(request.get("lunar100", False)),
+            "terminator_diameters": diameters,
             "region": region,
             "obstacles": obstacles,
         }
@@ -4586,6 +5040,7 @@ class MoonService:
                 parse_observer(when),
                 viewpoint=parse_viewpoint(request),
             )
+            view = _manual_light_view(view, request)
             preview = request.get("preview") or {}
             width = int(_f(preview, "width", PREVIEW_WIDTH))
             frame = moonlib.disk_frame(view, width, width)
@@ -4650,17 +5105,12 @@ class MoonService:
         return payload
 
     def features(self) -> Dict[str, Any]:
-        """The searchable catalogue, built once and then only serialised.
-
-        Built outside the lock: :meth:`catalogue` takes it, and the two together
-        would deadlock the request that first asks for the index.
-        """
-        index = self._feature_index
-        if index is None:
-            index = feature_index(self.catalogue())
-            with self._lock:
-                self._feature_index = index
-        return index
+        """Keep the search index on the same catalogue revision as the labels."""
+        with self._lock:
+            catalogue = self._catalogue_locked()
+            if self._feature_index is None:
+                self._feature_index = feature_index(catalogue)
+            return self._feature_index
 
     # -- 测量工具 ---------------------------------------------------------
     def profile(self, request: Dict[str, Any]) -> Dict[str, Any]:
@@ -4712,7 +5162,7 @@ class MoonService:
             raise moonlib.MoonlibError(wanted)
         with self._lock:
             terrain = self._linear_terrain
-        return moonlib.region_frame(
+        frame = moonlib.region_frame(
             view,
             float(region["lon_deg"]),
             float(region["lat_deg"]),
@@ -4723,6 +5173,9 @@ class MoonService:
             terrain=terrain or self.terrain(),
             target_elevation_km=region.get("target_elevation_km"),
         )
+
+        ground = region.get("ground_projection")
+        return GroundFrameProjection(**vars(frame), ground=ground) if ground else frame
 
 
 # ---------------------------------------------------------------------------
@@ -4861,6 +5314,8 @@ def _frame_carrier(frame: Any, image: Any) -> Any:
     region = getattr(getattr(frame, "render", None), "region", None)
     render.view = view
     render.region = region
+    render.terrain = getattr(frame.render, "terrain", None)
+    render.stats = getattr(frame.render, "stats", None) or {}
     return SimpleNamespace(et=getattr(frame, "et", None),
                            when_utc=getattr(frame, "when_utc", None),
                            render=render)
@@ -4910,6 +5365,7 @@ def _frame_processor(
             None,
             train,
             exposure_scale=1.0,
+            eclipse_hdr_strength=float(stats.get("eclipse_hdr_strength", 0.0)),
             arcsec_per_pixel=plate_scale,
             seeing_fwhm_arcsec=_f(atmosphere, "seeing", 0.8),
             frame_selection_gain=_f(atmosphere, "frame_selection_gain", 1.0),
@@ -5039,6 +5495,8 @@ def _animation_annotations(value: Any) -> Dict[str, Any]:
     }
     style["uniform"] = bool(value.get("uniform"))
     style["bold"] = bool(value.get("bold"))
+    style["mountain_outlines"] = bool(value.get("mountain_outlines", True))
+    style["linear_outlines"] = bool(value.get("linear_outlines", True))
     satellite = str(value.get("satellite") or "full")
     if satellite not in ("full", "letter"):
         satellite = "full"
@@ -5146,10 +5604,11 @@ class _AnimationLabelPainter:
                 terrain=terrain,
                 target_elevation_km=getattr(rendered, "target_elevation_km", None),
             )
-        return disk_frame(
-            view, int(width), int(height),
-            disk_fraction=float(self._settings.disk_fraction),
-        )
+        stats = getattr(item.render, "stats", None) or {}
+        diameter = stats.get("apparent_diameter_pixels")
+        fraction = (float(diameter) / min(self._settings.width, self._settings.height)
+                    if diameter is not None else float(self._settings.disk_fraction))
+        return disk_frame(view, int(width), int(height), disk_fraction=fraction)
 
     def _plan(self, item: Any, width: int, height: int,
               projection: Optional[Any] = None) -> Any:
@@ -5341,7 +5800,30 @@ def _data_url(png: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
 
 
-def disk_payload(image: np.ndarray, geometry: Dict[str, Any]) -> Dict[str, Any]:
+@lru_cache(maxsize=24)
+def _principal_phases_in_month(year: int, month: int) -> Tuple[Any, ...]:
+    start = datetime(year, month, 1, tzinfo=timezone.utc)
+    end = (start + timedelta(days=32)).replace(day=1)
+    margin = timedelta(days=35)
+    try:
+        return tuple(moonlib.find_phase_events((start - margin, end + margin)))
+    except moonlib.MoonlibError:
+        return ()
+
+
+def _neighboring_phases(value: datetime) -> Dict[str, Dict[str, str]]:
+    previous: Dict[str, str] = {}
+    following: Dict[str, str] = {}
+    for phase in _principal_phases_in_month(value.year, value.month):
+        if phase.when_utc < value:
+            previous[phase.kind.value] = phase.when_utc.isoformat()
+        elif phase.when_utc > value:
+            following.setdefault(phase.kind.value, phase.when_utc.isoformat())
+    return {"previous": previous, "next": following}
+
+
+def disk_payload(image: Any, geometry: Dict[str, Any],
+                 cancel: Optional[Callable[[], bool]] = None) -> Dict[str, Any]:
     """The body of ``/api/disk``: the picture, the geometry, and the gain map.
 
     The gain map travels at the **top level**, not inside ``geometry``.  It is a
@@ -5350,14 +5832,154 @@ def disk_payload(image: np.ndarray, geometry: Dict[str, Any]) -> Dict[str, Any]:
     ``payload.hdr``, the server had written ``payload.geometry.hdr``, and the
     failure surfaced as "the base image is not a data URL".
     """
-    body: Dict[str, Any] = {
-        "geometry": geometry,
-        "image": _data_url(encode_png(image)),
-    }
+    _check_disk_cancelled(cancel)
+    if isinstance(image, np.ndarray):
+        png = encode_png(image)
+    else:
+        with _DiskEncodeBuffer(cancel) as buffer:
+            image.save(buffer, format="PNG")
+            png = buffer.getvalue()
+    _check_disk_cancelled(cancel)
+    body: Dict[str, Any] = {"geometry": geometry, "image": _data_url(png)}
     gain = geometry.pop("hdr", None)
     if gain is not None:
         body["hdr"] = gain
     return body
+
+
+class _DiskEncodeBuffer(io.BytesIO):
+    """Release an image encode between writes when its request is gone."""
+
+    def __init__(self, cancel: Optional[Callable[[], bool]]) -> None:
+        super().__init__()
+        self.cancel = cancel
+
+    def write(self, data: bytes) -> int:
+        _check_disk_cancelled(self.cancel)
+        return super().write(data)
+
+
+def _disk_pil_image(image: Any, cancel: Optional[Callable[[], bool]] = None) -> Any:
+    from PIL import Image
+
+    if not isinstance(image, np.ndarray):
+        return image
+    raw = Image.new("RGB", (image.shape[1], image.shape[0]))
+    for y in range(0, image.shape[0], 128):
+        _check_disk_cancelled(cancel)
+        band = np.rint(np.clip(image[y:y + 128], 0.0, 1.0) * 255).astype(np.uint8)
+        raw.paste(Image.fromarray(band).convert("RGB"), (0, y))
+    return raw
+
+
+def _scale_disk_image(image: Any, scale: float, fill=0) -> Any:
+    from PIL import Image
+
+    width, height = image.size
+    scaled = image.resize((max(1, round(width * scale)), max(1, round(height * scale))),
+                          Image.Resampling.LANCZOS)
+    frame = Image.new(image.mode, image.size, fill)
+    frame.paste(scaled, ((width - scaled.width) // 2, (height - scaled.height) // 2))
+    return frame
+
+
+def _encode_disk_export(image: Any, geometry: Dict[str, Any],
+                        options: Dict[str, Any],
+                        cancel: Optional[Callable[[], bool]] = None) -> Tuple[bytes, str, Optional[bytes]]:
+    from PIL import Image, ImageFilter
+
+    _check_disk_cancelled(cancel)
+    raw = _disk_pil_image(image, cancel)
+    if _transparent_disk(options) and raw.mode != "RGBA":
+        raise moonlib.MoonlibError("透明背景需要用当前全月面重新渲染。")
+    source = raw
+    width = int(_f(options, "width", raw.width))
+    if width != raw.width:
+        if not MIN_PX <= width <= raw.width:
+            raise moonlib.MoonlibError("保存分辨率须介于 64 px 和当前分辨率之间。")
+        raw = raw.resize((width, width), Image.Resampling.LANCZOS)
+
+    preview = None
+    if options.get("preview") and raw.width <= MAX_DISK_PX:
+        base = raw
+        if raw.mode == "RGBA":
+            base = Image.new("RGB", raw.size)
+            base.paste(raw, mask=raw.getchannel("A"))
+        with _DiskEncodeBuffer(cancel) as buffer:
+            base.save(buffer, format="PNG")
+            preview = buffer.getvalue()
+    _check_disk_cancelled(cancel)
+
+    dx = int(max(-raw.width, min(raw.width, _f(options, "shift_x", 0))))
+    if options.get("centre_lit") and "shift_x" not in options:
+        sample = raw.resize((512, 512), Image.Resampling.BOX).convert("L")
+        pixels = np.asarray(sample, dtype=np.float64)
+        mass = np.maximum(0, pixels - 3).sum(axis=0)
+        if mass.sum() > 0 and pixels.max() >= 6:
+            centre = float(np.dot(mass, np.arange(512) + 0.5) / mass.sum())
+            dx = int(round((centre - 256) * raw.width / 1024))
+    if dx:
+        shifted = Image.new(raw.mode, raw.size)
+        shifted.paste(raw, (-dx, 0))
+        raw = shifted
+    smooth = max(0.0, min(1.8, _f(options, "smooth", 0.0)))
+    if smooth:
+        blur = ImageFilter.GaussianBlur(smooth * raw.width / source.width)
+        raw = (raw.convert("RGBa").filter(blur).convert("RGBA")
+               if raw.mode == "RGBA" else raw.filter(blur))
+    if options.get("overlay"):
+        overlay = _decode_data_url(options["overlay"], "RGBA", "the full-disk annotations")
+        for top in range(0, raw.height, 512):
+            _check_disk_cancelled(cancel)
+            bottom = min(top + 512, raw.height)
+            box = (0, top * overlay.height / raw.height, overlay.width,
+                   bottom * overlay.height / raw.height)
+            band = overlay.resize((raw.width, bottom - top), Image.Resampling.LANCZOS, box=box)
+            if raw.mode == "RGBA":
+                raw.alpha_composite(band, (0, top))
+            else:
+                raw.paste(band, (0, top), band.getchannel("A"))
+
+    gain = geometry.pop("export_gain", None)
+    cached_gain = options.get("hdr") or {}
+    if gain is None and cached_gain.get("gain") and cached_gain.get("metadata"):
+        gain_image = _decode_data_url(cached_gain["gain"], "L", "the full-disk gain map")
+        gain = _gain_map_from_metadata(np.asarray(gain_image, dtype=np.float32) / 255,
+                                       cached_gain["metadata"])
+    diameter = _f(geometry, "angular_diameter_deg", 0)
+    angular_scale = options.get("angular_scale")
+    if "angular_scale" in options and angular_scale is None and diameter > 0:
+        angular_scale = diameter * 60 / 34
+    scale = max(0.05, min(2.0, _finite(angular_scale, 1.0)))
+    if scale != 1.0:
+        raw = _scale_disk_image(raw, scale)
+    _check_disk_cancelled(cancel)
+    if gain is not None:
+        metadata = moonlib.gain_map_metadata(gain)
+        gain_data = gain.data
+        if gain_data.shape != (raw.height, raw.width):
+            gain_data = _resize_gain(gain_data, (raw.height, raw.width))
+        if dx:
+            gain_data = _shift_gain(gain_data, dx, 0)
+        if scale != 1.0:
+            gain_data = np.asarray(_scale_disk_image(Image.fromarray(gain_data), scale, fill=0))
+        gain = _gain_map_from_metadata(gain_data, metadata)
+        with tempfile.TemporaryDirectory(prefix="moonlib-hdr-") as directory:
+            path = Path(directory) / "hdr.jpg"
+            sdr = np.asarray(raw, dtype=np.float32) / 255.0
+            _check_disk_cancelled(cancel)
+            moonlib.write_gain_map_jpeg(path, sdr, gain, quality=95, metadata=metadata)
+            _check_disk_cancelled(cancel)
+            return path.read_bytes(), "image/jpeg", preview
+
+    fmt, mime, settings = {
+        "jpg": ("JPEG", "image/jpeg", {"quality": 95}),
+        "tif": ("TIFF", "image/tiff", {"compression": "tiff_deflate"}),
+    }.get(options.get("format"), ("PNG", "image/png", {}))
+    with _DiskEncodeBuffer(cancel) as body:
+        raw.save(body, format=fmt, **settings)
+        _check_disk_cancelled(cancel)
+        return body.getvalue(), mime, preview
 
 
 def _decode_data_url(url: Any, mode: str = "RGB", what: str = "the image") -> Any:
@@ -5453,7 +6075,7 @@ def _globe_filename(
 def _model_filename(
     request: Dict[str, Any], info: Dict[str, Any], extension: str
 ) -> str:
-    when = (request.get("when") or {}).get("at") or "now"
+    when = info.get("photo_utc") or (request.get("when") or {}).get("at") or "now"
     stamp = re.sub(r"[^0-9]", "", str(when))[:12] or "now"
     lat = float(info.get("lat_deg") or 0.0)
     lon = float(info.get("lon_deg") or 0.0)
@@ -5525,6 +6147,19 @@ class Handler(BaseHTTPRequestHandler):
             "application/json; charset=utf-8",
         )
 
+    def _disk_export(self, image: Any, geometry: Dict[str, Any],
+                     options: Dict[str, Any]) -> None:
+        body, mime, preview = _encode_disk_export(image, geometry, options, self._client_gone)
+        if self._client_gone(force=True):
+            return
+        if options.get("download_only"):
+            return self._send(200, body, mime)
+        payload = {"export": "data:" + mime + ";base64," + base64.b64encode(body).decode("ascii"),
+                   "geometry": geometry}
+        if preview is not None:
+            payload["image"] = _data_url(preview)
+        return self._json(200, payload)
+
     def _body(self) -> Dict[str, Any]:
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b"{}"
@@ -5562,7 +6197,7 @@ class Handler(BaseHTTPRequestHandler):
     # -- routes ---------------------------------------------------------
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/ui-preview", "/ui-preview/"):
             # The defaults are injected before app.js runs: the first render
             # already uses them, with no flash of the markup's old values.
             defaults = self.service.default_settings().get("settings") or {}
@@ -5609,7 +6244,11 @@ class Handler(BaseHTTPRequestHandler):
                     "lon": float(first("lon", "120") or 120),
                 },
             }
-            png = self.service.globe_texture({"when": when}, width)
+            try:
+                manual_sun = json.loads(first("manual_sun", "null"))
+                png = self.service.globe_texture({"when": when, "manual_sun": manual_sun}, width)
+            except (ValueError, moonlib.MoonlibError) as error:
+                return self._json(400, {"error": str(error)})
             return self._send(200, png, "image/png")
         if path == "/api/settings":
             return self._json(200, self.service.settings.list())
@@ -5617,25 +6256,45 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, self.service.default_settings())
         if path == "/api/clair-obscur":
             return self._json(200, self.service.clair_obscur_catalogue())
+        if path == "/api/clair-obscur/editor":
+            try:
+                return self._json(200, self.service.clair_editor())
+            except (OSError, ValueError, csv.Error, moonlib.MoonlibError) as error:
+                return self._json(400, {"error": str(error)})
         match = re.fullmatch(r"/api/patch/(\d+)", path)
         if match:
             return self._json(200, self.service.patch_status(match.group(1)))
-        match = re.fullmatch(r"/api/animation/(\d+)(/file)?", path)
+        match = re.fullmatch(r"/api/animation/(\d+)(?:/(file|frames))?", path)
         if match:
             job_id = match.group(1)
             if match.group(2):
                 # The MP4 itself: a real file, not a data URL, because an
                 # animation is tens of megabytes and base64 would inflate it.
                 try:
-                    file_path = self.service.animation_file(job_id)
+                    file_path = self.service.animation_file(job_id, archive=match.group(2) == "frames")
                 except moonlib.MoonlibError as error:
                     return self._json(404, {"error": str(error)})
-                return self._send(
-                    200, file_path.read_bytes(), "video/mp4",
-                    filename=f"moon-animation-{job_id}.mp4",
-                )
+                content_type = "application/zip" if file_path.suffix == ".zip" else "video/mp4"
+                return self._attachment(file_path, content_type)
             return self._json(200, self.service.animation_status(job_id))
         return self._json(404, {"error": f"no route {path}"})
+
+    def _attachment(self, path: Path, content_type: str) -> None:
+        try:
+            handle = path.open("rb")
+        except FileNotFoundError:
+            return self._json(404, {"error": "下载文件已清理。"})
+        try:
+            with handle:
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+                self.send_header("Content-Length", str(os.fstat(handle.fileno()).st_size))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                shutil.copyfileobj(handle, self.wfile, length=256 * 1024)
+        except ConnectionError:
+            pass
 
     def _file(self, path: Path, content_type: str) -> None:
         if not path.is_file():
@@ -5649,6 +6308,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             request = self._body()
             if path == "/api/disk":
+                if self._client_gone(force=True):
+                    return
                 preview = request.get("preview") or {}
                 image, geometry = self.service.disk(
                     request,
@@ -5658,7 +6319,16 @@ class Handler(BaseHTTPRequestHandler):
                     cancel=self._client_gone,
                     uncapped=bool(request.get("uncapped")),
                 )
-                return self._json(200, disk_payload(image, geometry))
+                export = request.get("large_export")
+                if isinstance(export, dict):
+                    return self._disk_export(image, geometry, export)
+                payload = disk_payload(image, geometry, self._client_gone)
+                if self._client_gone(force=True):
+                    return
+                return self._json(200, payload)
+            if path == "/api/disk/export":
+                image = _decode_data_url(request.get("base"), "RGB", "the full-disk image")
+                return self._disk_export(image, {}, request.get("large_export") or {})
             if path == "/api/region":
                 image, info, render_id, raw = self.service.region(
                     request, cancel=self._client_gone
@@ -5796,6 +6466,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, self.service.settings.list())
             if path == "/api/clair-obscur/refresh":
                 return self._json(200, self.service.refresh_clair_obscur())
+            if path == "/api/clair-obscur/editor":
+                try:
+                    return self._json(200, self.service.update_clair_editor(request))
+                except (OSError, ValueError, csv.Error) as error:
+                    return self._json(400, {"error": str(error)})
             return self._json(404, {"error": f"no route {path}"})
         except StaleRender as error:
             if self._client_gone(force=True):

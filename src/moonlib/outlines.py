@@ -4,7 +4,8 @@ The IAU outline download (``tools/fetch_moon_outlines.py``) leaves two files:
 an untouched archive and a drawing copy whose per-feature ``label`` says how
 the shape should be drawn and typeset.  The map page and the simulator both
 want the drawing copy, because it is already reduced to the geometry a
-renderer needs: a circle for a crater, a path for a rille, a ring for a mare.
+renderer needs: a circle for a crater, traced line parts for a rille, a ring
+for a mare.
 
 Nothing here parses or validates that file at import time: a checkout without
 the download must still start, just without outlines.  :func:`outline_index`
@@ -28,6 +29,7 @@ __all__ = [
     "outline_for",
     "outlines_available",
     "normalise_name",
+    "line_parts",
 ]
 
 #: File name looked for in the package data directory, then in ``out/``.
@@ -40,6 +42,17 @@ _CACHE: Optional[Tuple[float, Dict[str, Dict[str, Any]]]] = None
 def normalise_name(name: str) -> str:
     """Case- and space-insensitive key for matching a gazetteer row."""
     return " ".join(str(name or "").split()).casefold()
+
+
+def line_parts(entry: Dict[str, Any]) -> list[list[list[float]]]:
+    """Return the source polylines, keeping each branch or gap intact."""
+    geometry = entry.get("geometry") or {}
+    coordinates = geometry.get("coordinates") or []
+    if geometry.get("type") == "LineString":
+        return [coordinates] if len(coordinates) >= 2 else []
+    if geometry.get("type") == "MultiLineString":
+        return [part for part in coordinates if len(part) >= 2]
+    return []
 
 
 def _candidates() -> Tuple[Path, ...]:

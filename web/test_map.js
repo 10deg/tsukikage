@@ -1,11 +1,8 @@
 /* Harness for the map page: boot it against a stub DOM and a canned server.
  *
- * The map page has no test of its own and the panel/class rework touched most
- * of its wiring, so this one boots the real map.js the way the browser does --
- * every id in index.html is a real element, the canvas is a recording stub, the
- * API is a table of answers -- and then drives the controls the rework added:
- * the class chips, the time nudge ladder, the column splitters, the collapse
- * caret and the zoom caps.
+ * Every id in index.html is an element, the canvas is a recording stub and the
+ * API is a table of answers. The harness drives the map controls and checks
+ * the resulting UI state, requests and drawing operations.
  *
  *   node web/test_map.js
  */
@@ -21,6 +18,7 @@ const { check, finish } = runner;
 
 const html = fs.readFileSync(path.join(__dirname, 'map', 'index.html'), 'utf8');
 const mapStyle = fs.readFileSync(path.join(__dirname, 'map', 'map.css'), 'utf8');
+const mapScript = fs.readFileSync(path.join(__dirname, 'map', 'map.js'), 'utf8');
 
 /* ── the elements ─────────────────────────────────────────────────────────
  *
@@ -54,6 +52,7 @@ class El {
       _values: {},
       setProperty(name, value) { this._values[name] = value; },
       getPropertyValue(name) { return this._values[name] || ''; },
+      removeProperty(name) { delete this._values[name]; },
     };
     this.listeners = {};
     this.classes = new Set(String(this.attrs.class || '').split(/\s+/).filter(Boolean));
@@ -80,6 +79,8 @@ class El {
 
   get textContent() { return this._text; }
   set textContent(value) { this._text = String(value); }
+  get parentElement() { return this.parent; }
+  get nextElementSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1] || null; }
   get className() { return [...this.classes].join(' '); }
   set className(value) {
     this.classes = new Set(String(value).split(/\s+/).filter(Boolean));
@@ -88,9 +89,14 @@ class El {
   set innerHTML(_value) { this.children = []; }
 
   appendChild(child) {
+    return this.insertBefore(child, null);
+  }
+
+  insertBefore(child, before) {
     if (child.parent) child.parent.children = child.parent.children.filter((c) => c !== child);
     child.parent = this;
-    this.children.push(child);
+    const index = this.children.indexOf(before);
+    this.children.splice(index < 0 ? this.children.length : index, 0, child);
     return child;
   }
 
@@ -103,7 +109,7 @@ class El {
   }
 
   fire(type, extra) {
-    const event = Object.assign({ target: this, preventDefault() {}, stopPropagation() {} }, extra || {});
+    const event = Object.assign({ type, target: this, currentTarget: this, preventDefault() {}, stopPropagation() {} }, extra || {});
     for (const handler of this.listeners[type] || []) handler(event);
     return event;
   }
@@ -128,6 +134,8 @@ class El {
 
   setPointerCapture() {}
   releasePointerCapture() {}
+  focus() {}
+  scrollIntoView() {}
 
   querySelector(selector) {
     return descendants(this).find((node) => matches(node, selector)) || null;
@@ -152,8 +160,8 @@ function descendants(node) {
 
 function matches(node, selector) {
   const selectorText = String(selector).trim();
-  if (selectorText === 'span') return node.tagName === 'SPAN';
-  if (selectorText === '.map-splitter') return node.classes.has('map-splitter');
+  const attribute = selectorText.match(/^\[([\w-]+)\]$/);
+  if (attribute) return node.getAttribute(attribute[1]) !== null;
   if (selectorText === '.mark-chip input') {
     return node.tagName === 'INPUT' && Boolean(node.parent && node.parent.classes.has('mark-chip'));
   }
@@ -168,102 +176,35 @@ function matches(node, selector) {
     return node.id === selectorText.slice(1);
   }
   if (selectorText.startsWith('.')) return node.classes.has(selectorText.slice(1));
-  return false;
-}
-
-function tagsFromMarkup(source) {
-  // Element name + attribute text for each tag with an id, plus the structural
-  // bits the script queries for (nudges, splitters, mark chips).
-  const tags = [];
-  const pattern = /<([a-zA-Z][\w-]*)([^>]*?)>/g;
-  let match;
-  while ((match = pattern.exec(source))) {
-    const tag = match[1].toLowerCase();
-    if (tag === 'script' || tag === 'link' || tag === 'meta' || tag === 'title') continue;
-    tags.push({ tag, attrs: parseAttributes(match[2]) });
-  }
-  return tags;
+  return node.tagName === selectorText.toUpperCase();
 }
 
 function buildDom(source) {
   const byId = {};
-  const all = [];
-  let hostLabelClasses = null;
-  let hostNudges = null;
-  let mapBar = null;
-  let documentElement = new El('html', {});
-  const markParents = {};
-
-  for (const { tag, attrs } of tagsFromMarkup(source)) {
-    const element = new El(tag, attrs);
+  const root = new El('document', {});
+  const parents = [root];
+  const voidTags = new Set(['br', 'hr', 'img', 'input', 'link', 'meta']);
+  const pattern = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][\w-]*)([^>]*?)>/g;
+  for (const [, closing, tag, attrs] of source.matchAll(pattern)) {
+    if (!tag) continue;
+    if (closing) {
+      if (parents.at(-1).tagName === tag.toUpperCase()) parents.pop();
+      continue;
+    }
+    const element = new El(tag, parseAttributes(attrs));
+    parents.at(-1).appendChild(element);
     if (element.id) byId[element.id] = element;
-    all.push(element);
-    if (element.id === 'label-classes') hostLabelClasses = element;
-    if (element.id === 'light-nudges') hostNudges = element;
-    if (element.id === 'map-label-bar') mapBar = element;
-    // The mark chips are labels that wrap their own checkbox; the markup gives
-    // the input, so the chip is built around it once the input exists.
-    if (element.classes.has('mark-chip')) markParents[element.id] = element;
+    if (!voidTags.has(tag) && !attrs.endsWith('/')) parents.push(element);
   }
-  // Mark chips: the input is a sibling in the markup, a child here.
-  const chips = {};
-  for (const { tag, attrs } of tagsFromMarkup(source)) {
-    if (tag !== 'input') continue;
-    const input = attrs.id ? byId[attrs.id] : null;
-    if (!input || !input.id.startsWith('mark-')) continue;
-    const chip = new El('label', { class: 'mark-chip' });
-    chip.appendChild(input);
-    all.push(chip);
-    chips[input.id] = chip;
-  }
-  // Nudge buttons.
-  const nudgePattern = /data-nudge="([^"]+)"/g;
-  let nudge;
-  while ((nudge = nudgePattern.exec(source))) {
-    const button = new El('button', { 'data-nudge': nudge[1] });
-    hostNudges.appendChild(button);
-    all.push(button);
-  }
-  // Splitters.
-  const splitters = [];
-  for (const target of ['left', 'right']) {
-    const splitter = new El('div', { class: 'map-splitter', 'data-target': target });
-    all.push(splitter);
-    splitters.push(splitter);
-  }
-  for (const id of ['map-stage', 'map-canvas']) {
-    if (byId[id]) byId[id].getBoundingClientRect = () => (
-      { left: 0, top: 0, width: 1200, height: 800, right: 1200, bottom: 800 });
-  }
-
-  const universe = () => {
-    // Static markup plus everything the script has built into it since.
-    const out = [];
-    const seen = new Set();
-    const add = (node) => {
-      if (seen.has(node)) return;
-      seen.add(node);
-      out.push(node);
-      for (const child of node.children || []) add(child);
-    };
-    for (const node of all) add(node);
-    return out;
-  };
-  const body = new El('body', {});
   const document = {
-    body,
-    documentElement,
+    body: root.querySelector('body'),
     getElementById: (id) => byId[id] || null,
-    querySelector: (selector) => universe().find((node) => matches(node, selector)) || null,
-    querySelectorAll: (selector) => universe().filter((node) => matches(node, selector)),
+    querySelector: (selector) => root.querySelector(selector),
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
     createElement: (tag) => new El(tag, {}),
     addEventListener() {},
   };
-  // Every element can look up from the document root, which is what
-  // `element.closest()` needs for the chips' inputs.
-  for (const element of all) element.document = document;
-  if (mapBar) document.bodyBar = mapBar;
-  return { document, byId, all, splitters, chips, markParents };
+  return { document, byId };
 }
 
 /* ── canvas, images, network ────────────────────────────────────────────── */
@@ -349,6 +290,11 @@ function fakeFetch(url, options) {
       label: custom ? '自定义' : 'DE440',
       file: custom ? 'de442s.bsp' : null,
       choices: [{ name: 'de442s.bsp', path: '/kernels/de442s.bsp' }],
+      available: [
+        { id: 'recent', label: 'DE440', mode: 'recent', file: null },
+        { id: 'long', label: 'DE441', mode: 'long', file: null },
+        { id: 'file:de442s.bsp', label: 'de442s.bsp', mode: 'custom', file: 'de442s.bsp' },
+      ],
       loaded: ['de440s.bsp'],
     });
   }
@@ -383,6 +329,10 @@ function fakeFetch(url, options) {
 }
 
 const dom = buildDom(html);
+const narrowLayout = {
+  matches: false,
+  addEventListener(_type, handler) { this.onchange = handler; },
+};
 const sandbox = {
   console,
   document: dom.document,
@@ -392,7 +342,7 @@ const sandbox = {
     innerHeight: 900,
     addEventListener() {},
     ResizeObserver: class { observe() {} disconnect() {} },
-    getComputedStyle: () => ({ getPropertyValue: () => '238px' }),
+    matchMedia: () => narrowLayout,
     location: { hash: '', href: 'http://127.0.0.1:8766/' },
     history: { replaceState(...args) { historyWrites.push(args); } },
     localStorage: {
@@ -403,7 +353,6 @@ const sandbox = {
   navigator: { clipboard: { writeText: async () => {} } },
   location: { hash: '', href: 'http://127.0.0.1:8766/' },
   history: { replaceState(...args) { historyWrites.push(args); } },
-  getComputedStyle: () => ({ getPropertyValue: () => '238px' }),
   ResizeObserver: class { observe() {} disconnect() {} },
   Image: FakeImage,
   URLSearchParams,
@@ -418,8 +367,8 @@ sandbox.globalThis = sandbox;
 
 const source = fs.readFileSync(path.join(__dirname, 'map', 'map.js'), 'utf8')
   + '\n;globalThis.__t = { state, zoomBy, fitView, lightingWhen, nudgeLighting, '
-  + 'terminatorPoints, readMarks, syncMarkChips, setAllLayers, wireSplitters, featureRimSegments, '
-  + 'applyLightingSoon, loadLayers, resizeCanvas, moonToPhoto, photoToSphere, drawPhotoOverlay, movePhoto, orderedPhotos, setRightTab, screenToLonLat, lonlatToScreen, filteredPhotos, reorderPhoto, rebuildPhotoList, featureAt, clampCenter, addManualMarkAt, manualAt, clearManualMarks, labelAvoidanceEnabled, densityIsMax, setMapFullscreen, graticuleStep, selectPhoto, drawGraticule, labelTier, paintGlobeBase, globeRadius, globeBasis, placeFeatureLabel, layoutFeatureLabel, paintFeatureLabel, drawFeatures, featureName, searchName, refreshFeatures, viewZoom, globeFeatureBounds, projectionSourceWindow, measure, setMapMeasure, measureDistanceKm, measureText, measureCirclePoint, measureLinePoint, measureScreen, formatCoord, projectOutlineSegments, drawFeatureOutline, textAlongPath, selectedTextHit, beginTextDrag, textDragMove, textTrackKey, selectFeature, textFollowFeature, densityGateSet, labelColourFor, labelTextColourFor, labelFontFor, visibleOutlineAnchor };';
+  + 'terminatorPoints, readMarks, syncMarkChips, setAllLayers, featureRimSegments, '
+  + 'applyLightingSoon, loadLayers, resizeCanvas, moonToPhoto, photoToSphere, drawPhotoOverlay, movePhoto, orderedPhotos, setRightTab, screenToLonLat, lonlatToScreen, filteredPhotos, reorderPhoto, rebuildPhotoList, featureAt, clampCenter, addManualMarkAt, manualAt, clearManualMarks, labelAvoidanceEnabled, densityIsMax, setMapFullscreen, graticuleStep, selectPhoto, drawGraticule, labelTier, paintGlobeBase, globeRadius, globeBasis, placeFeatureLabel, layoutFeatureLabel, paintFeatureLabel, drawFeatures, featureName, searchName, refreshFeatures, viewZoom, globeFeatureBounds, projectionSourceWindow, measure, setMapMeasure, measureDistanceKm, measureText, measureCirclePoint, measureLinePoint, measureScreen, formatCoord, projectOutlineSegments, drawFeatureOutline, textAlongPath, selectedTextHit, beginTextDrag, textDragMove, textTrackKey, selectFeature, textFollowFeature, densityGateSet, densityPasses, drawFeatureMarker, graticuleParallels, labelColourFor, labelTextColourFor, labelFontFor, visibleOutlineAnchor, transferViewBetweenProjections, overlayQuery, tileQuery, applyMapEphemeris };';
 vm.createContext(sandbox);
 vm.runInContext(source, sandbox, { filename: 'map.js' });
 
@@ -438,12 +387,21 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   {
     const topBar = html.slice(html.indexOf('id="map-label-bar"'),
       html.indexOf('id="annot-detail"'));
+    const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'));
+    check('the annotation controls are in the top header',
+      /id="labels-toggle"/.test(header) && /id="map-label-options-toggle"/.test(header));
+    check('density and reset stay outside the annotation settings',
+      /id="label-density"[\s\S]*?id="map-label-reset"/.test(topBar));
     check('全选/全不选 left the top line',
       !/classes-all|classes-none/.test(topBar));
-    check('全选/全不选 sit at the right of the class row',
-      /class="class-row"[\s\S]*?id="label-classes"[\s\S]*?class="class-actions"[\s\S]*?id="classes-all"[\s\S]*?id="classes-none"/.test(html));
+    check('the annotation settings use one triangle disclosure',
+      dom.byId['map-label-options-toggle'].classList.contains('caret')
+      && dom.byId['annot-detail'].querySelectorAll('[data-map-fold]').length === 0);
+    check('全选/全不选 are beside the visible class chips',
+      dom.byId['map-label-classes'].children[0] === dom.byId['label-classes']
+      && dom.byId['classes-all'].parentElement === dom.byId['classes-none'].parentElement);
   }
-  const chips = dom.document.querySelectorAll('.cls-chip');
+  const chips = dom.byId['label-classes'].querySelectorAll('.cls-chip');
   check('one chip per feature class is built',
     chips.length === 2, String(chips.length));
   check('the base raster is a display switch, not a layer row',
@@ -454,16 +412,37 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     dom.byId['label-density'].value === '0.5'
     && dom.byId['density-value'].textContent === '50%',
     `${dom.byId['label-density'].value} / ${dom.byId['density-value'].textContent}`);
+
+  {
+    const chip = chips[0];
+    const key = chip.children.find((node) => node.tagName === 'INPUT')
+      .dataset.layer;
+    const mode = () => T.state.emphasis.has(key) ? 'emphasis'
+      : T.state.active.has(key) ? 'on' : 'off';
+    chip.fire('click');
+    check('a class chip cycles 开 → 强调', mode() === 'emphasis'
+      && chip.dataset.state === 'emphasis', chip.dataset.state);
+    chip.fire('click');
+    check('and then 强调 → 关', mode() === 'off'
+      && chip.dataset.state === 'off', chip.dataset.state);
+    chip.fire('click');
+    check('and back to 开', mode() === 'on'
+      && chip.dataset.state === 'on', chip.dataset.state);
+  }
   check('the moon readout starts folded to its basic rows',
-    dom.byId['moon-info'].dataset.collapsed === 'true'
+    dom.byId['map-moon-extra'].hidden === true
+    && dom.byId['map-moon-info'].hidden === false
     && dom.byId['moon-info-toggle'].getAttribute('aria-expanded') === 'false');
   dom.byId['moon-info-toggle'].fire('click');
   check('and it can be expanded',
-    dom.byId['moon-info'].dataset.collapsed === 'false'
+    dom.byId['map-moon-extra'].hidden === false
     && dom.byId['moon-info-toggle'].getAttribute('aria-expanded') === 'true');
   check('display has base brightness, shadow bias and earthshine controls',
     ['base-brightness', 'shadow-bias', 'earthshine-on']
       .every((id) => Boolean(dom.byId[id])));
+  check('projection is the first, emphasized display field',
+    dom.byId['map-display'].children[0] === dom.byId['projection'].parentElement
+    && dom.byId['projection'].parentElement.classList.contains('projection-field'));
   check('they start at 1, 0 and on',
     T.state.brightness === 1 && T.state.shadowBias === 0
     && T.state.earthshine === true);
@@ -495,6 +474,19 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   check('earthshine can be switched off', T.state.earthshine === false);
   dom.byId['earthshine-on'].checked = true;
   dom.byId['earthshine-on'].fire('change');
+  {
+    const lowSun = dom.byId['low-sun-static'];
+    const controls = ['light-on', 'surface-texture'].map((id) => dom.byId[id]);
+    const previous = controls.map((input) => input.checked);
+    lowSun.checked = true;
+    lowSun.fire('change');
+    check('low-angle light disables and clears the incompatible switches',
+      T.state.lowSunStatic && controls.every((input) => input.disabled && !input.checked));
+    lowSun.checked = false;
+    lowSun.fire('change');
+    check('leaving low-angle light restores the prior selections',
+      controls.every((input, index) => !input.disabled && input.checked === previous[index]));
+  }
   dom.byId['base-brightness'].value = '1';
   dom.byId['base-brightness'].fire('input');
   dom.byId['shadow-bias'].value = '0';
@@ -571,26 +563,24 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   console.log('');
-  console.log('the two annotation layers have master switches');
+  console.log('landforms and geometry have independent controls');
   dom.byId['labels-toggle'].fire('click');
   check('地貌标注 closes every feature mark, label and rim',
     T.state.labels === false &&
     dom.byId['labels-toggle'].getAttribute('aria-pressed') === 'false');
   dom.byId['labels-toggle'].fire('click');
   check('and opens them again', T.state.labels === true);
-  dom.byId['marks-toggle'].fire('click');
-  check('几何标注 has its own master switch', T.state.marksOn === false &&
-    dom.byId['marks-toggle'].getAttribute('aria-pressed') === 'false'
-    && dom.byId['marks-toggle'].tagName === 'H2');
-  check('its title carries a border that follows the switch state',
-    /#marks-toggle\s*\{[^}]*border:\s*1px solid/.test(mapStyle)
-    && /#marks-toggle\[aria-pressed="false"\]\s*\{[^}]*border-color:\s*var\(--line\)/
-      .test(mapStyle)
-    && /#marks-toggle\[aria-pressed="false"\]\s*\{[^}]*color:\s*var\(--faint\)/
-      .test(mapStyle));
-  dom.byId['marks-toggle'].fire('click');
-  check('and it comes back without touching the labels',
-    T.state.marksOn === true && T.state.labels === true);
+  const marksAll = dom.byId['marks-all'];
+  const markInputs = dom.document.querySelectorAll('.mark-chip input');
+  marksAll.fire('click');
+  check('全不选 clears the individual marks and switches the action to 全选',
+    Object.values(T.state.marks).every((on) => !on)
+    && markInputs.every((input) => !input.checked) && marksAll.textContent === '全选');
+  marksAll.fire('click');
+  check('全选 selects all individual marks and keeps the landform switch on',
+    Object.values(T.state.marks).every(Boolean)
+    && markInputs.every((input) => input.checked)
+    && marksAll.textContent === '全不选' && T.state.labels);
 
   console.log('');
   console.log('a true-diameter rim does not draw across the date line');
@@ -639,47 +629,107 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   check('a nudged instant asks the server at once', calls > 1, String(calls));
 
   console.log('');
-  console.log('the columns are the reader’s');
-  const splitter = dom.splitters[0];
-  splitter.fire('pointerdown', { clientX: 300, pointerId: 1 });
-  splitter.fire('pointermove', { clientX: 380, pointerId: 1 });
-  splitter.fire('pointerup', { clientX: 380, pointerId: 1 });
-  const width = dom.document.documentElement.style.getPropertyValue('--left-w');
-  check('dragging the left edge sets the left column', width === '318px', width);
-  splitter.fire('pointerdown', { clientX: 300, pointerId: 2 });
-  splitter.fire('pointermove', { clientX: 0, pointerId: 2 });
-  splitter.fire('pointerup', { clientX: 0, pointerId: 2 });
-  check('dragging the left splitter past the edge hides the left column',
-    dom.byId['map-left'].dataset.collapsed === 'true'
-    && dom.document.documentElement.style.getPropertyValue('--left-w') === '0px',
-    dom.document.documentElement.style.getPropertyValue('--left-w'));
-  check('the hidden edge grows a restore handle',
-    splitter.dataset.collapsed === 'true'
-    && splitter.getAttribute('role') === 'button'
-    && /点击显示左栏/.test(splitter.title),
-    `${splitter.dataset.collapsed} / ${splitter.getAttribute('role')} / ${splitter.title}`);
-  splitter.fire('pointerdown', { clientX: 2, pointerId: 3 });
-  splitter.fire('pointerup', { clientX: 2, pointerId: 3 });
-  check('clicking the edge handle restores the collapsed column',
-    dom.byId['map-left'].dataset.collapsed === 'false'
-    && parseFloat(dom.document.documentElement.style.getPropertyValue('--left-w')) > 0,
-    dom.document.documentElement.style.getPropertyValue('--left-w'));
-  check('and the restore handle goes away',
-    splitter.dataset.collapsed === 'false'
-    && splitter.getAttribute('role') === 'separator');
+  console.log('the map workspace docks, folds and restores its windows');
+  {
+    const left = dom.byId['map-left'];
+    const right = dom.byId['map-right'];
+    const leftDivider = dom.byId['map-left-divider'];
+    const rightDivider = dom.byId['map-right-divider'];
+    const shell = dom.byId['map-shell'];
+    const floating = dom.byId['map-window-layer'];
+    const annotation = dom.byId['annot-detail'];
+    const annotationToggle = dom.byId['map-label-options-toggle'];
+    const foldFor = (id) => dom.document.querySelectorAll('[data-map-fold]').find(
+      (button) => button.getAttribute('aria-controls') === id);
+    check('five titled windows share a desktop left dock',
+      left.children.length === 5 && left.children.every((child) => child.dataset.mapWindow === 'left')
+      && !left.hidden && !right.hidden && annotation.hidden);
 
-  console.log('');
-  console.log('the annotation settings fold away');
-  check('they start folded into the header',
-    dom.byId['map-label-bar'].dataset.collapsed === 'true',
-    dom.byId['map-label-bar'].dataset.collapsed);
-  dom.byId['classes-toggle'].fire('click');
-  check('the caret opens the settings row',
-    dom.byId['map-label-bar'].dataset.collapsed === 'false',
-    dom.byId['map-label-bar'].dataset.collapsed);
-  dom.byId['classes-toggle'].fire('click');
-  check('and folds it again',
-    dom.byId['map-label-bar'].dataset.collapsed === 'true');
+    const observer = dom.byId['map-window-observer'];
+    foldFor('map-observer').fire('click');
+    check('folding one window leaves the other windows expanded',
+      dom.byId['map-observer'].hidden && !dom.byId['map-display'].hidden && !dom.byId['mark-bar'].hidden);
+    floating.appendChild(observer);
+    dom.byId['map-window-observer-reset'].fire('click');
+    check('window reset restores dock, order and default expansion',
+      left.children[0] === observer && !dom.byId['map-observer'].hidden);
+
+    const overlay = dom.byId['overlay-toggle'];
+    const overlayOptions = foldFor('overlay-options');
+    overlayOptions.fire('click');
+    check('overlay settings can be opened while the layer is off',
+      !T.state.overlayOn && !dom.byId['overlay-options'].hidden);
+    overlay.fire('click');
+    check('the overlay header switch enables the layer and expands the settings',
+      overlay.getAttribute('aria-pressed') === 'true' && T.state.overlayOn
+      && !dom.byId['overlay-options'].hidden);
+    overlayOptions.fire('click');
+    check('folding the overlay window leaves the overlay on',
+      T.state.overlayOn && dom.byId['overlay-options'].hidden);
+    overlayOptions.fire('click');
+    check('the parameters reopen while the overlay stays enabled',
+      T.state.overlayOn && !dom.byId['overlay-options'].hidden);
+    overlay.fire('click');
+    check('the same switch turns the layer off and leaves the settings folded',
+      overlay.getAttribute('aria-pressed') === 'false'
+      && !T.state.overlayOn && dom.byId['overlay-options'].hidden);
+
+    const header = dom.byId['map-header'];
+    const grip = dom.byId['map-header-grip'];
+    const dragGrip = (from, to) => {
+      grip.fire('pointerdown', {button: 0, pointerId: 4, clientY: from});
+      grip.fire('pointerup', {pointerId: 4, clientY: to});
+      grip.fire('click', {detail: 1});
+    };
+    dragGrip(52, 15);
+    check('dragging the header grip up collapses the toolbar without closing the docks',
+      header.hidden && !left.hidden && !right.hidden && grip.getAttribute('aria-expanded') === 'false');
+    dragGrip(6, 44);
+    check('dragging the grip down restores the toolbar', !header.hidden);
+    grip.fire('click', {detail: 0});
+    check('the grip also folds and restores through keyboard activation', header.hidden);
+    grip.fire('click', {detail: 0});
+
+    const widthProperty = '--map-left-width';
+    const initialWidth = 260;
+    const widened = initialWidth + 60;
+    left.getBoundingClientRect = () => ({ width: parseFloat(shell.style.getPropertyValue(widthProperty)) || initialWidth });
+    leftDivider.fire('pointerdown', { button: 0, clientX: initialWidth, pointerId: 1 });
+    leftDivider.fire('pointermove', { clientX: widened, pointerId: 1 });
+    leftDivider.fire('pointerup', { clientX: widened, pointerId: 1 });
+    check('dragging the divider widens the column', shell.style.getPropertyValue(widthProperty) === `${widened}px`);
+    leftDivider.fire('pointerdown', { button: 0, clientX: widened, pointerId: 2 });
+    leftDivider.fire('pointermove', { clientX: 8, pointerId: 2 });
+    leftDivider.fire('pointerup', { clientX: 8, pointerId: 2 });
+    leftDivider.fire('click', { detail: 1 });
+    check('dragging to the left edge hides the column and preserves its width',
+      left.hidden && shell.style.getPropertyValue(widthProperty) === `${widened}px`
+      && leftDivider.getAttribute('aria-expanded') === 'false');
+    leftDivider.fire('click', { detail: 0 });
+    check('the edge handle reopens the column', !left.hidden);
+    right.getBoundingClientRect = () => ({ width: 244 });
+    rightDivider.fire('pointerdown', { button: 0, clientX: 956, pointerId: 3 });
+    rightDivider.fire('pointermove', { clientX: 1196, pointerId: 3 });
+    rightDivider.fire('pointerup', { clientX: 1196, pointerId: 3 });
+    check('the right divider also hides at its outer edge', right.hidden);
+    rightDivider.fire('click', { detail: 0 });
+
+    narrowLayout.matches = true;
+    narrowLayout.onchange();
+    check('both docks initially fold in a compact layout', left.hidden && right.hidden);
+    leftDivider.fire('click');
+    rightDivider.fire('click');
+    check('each compact drawer closes the other one', left.hidden && !right.hidden);
+    annotationToggle.fire('click');
+    check('opening annotation settings closes the compact drawer', right.hidden && !annotation.hidden);
+    narrowLayout.matches = false;
+    narrowLayout.onchange();
+    check('wide layout restores the desktop column state', !left.hidden && !right.hidden);
+    check('the single disclosure shows the format controls and class chips together',
+      !annotation.hidden && !dom.byId['map-label-classes'].hidden && !dom.byId['map-label-appearance'].hidden);
+    annotationToggle.fire('click');
+    check('folding the settings leaves the annotation switch on', annotation.hidden && T.state.labels);
+  }
 
   console.log('');
   console.log('geometry marks are switches');
@@ -690,10 +740,9 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   dom.byId['mark-graticule'].checked = false;
   dom.byId['mark-graticule'].fire('change');
   check('and so does 经纬网', T.state.marks.graticule === false);
-  dom.byId['mark-terminator'].checked = true;
-  dom.byId['mark-terminator'].fire('change');
-  dom.byId['mark-graticule'].checked = true;
-  dom.byId['mark-graticule'].fire('change');
+  check('a partial selection offers 全选', marksAll.textContent === '全选');
+  marksAll.fire('click');
+  check('全选 brings back every unchecked mark', markInputs.every((input) => input.checked));
 
   console.log('');
   console.log('the terminator is a circle in three dimensions');
@@ -812,6 +861,216 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   T.state.photoActive.clear();
 
   console.log('');
+  console.log('map display toggles');
+  sandbox.document.getElementById('surface-texture').checked = false;
+  sandbox.document.getElementById('surface-texture').fire('change');
+  check('表面纹理 off removes the texture request', T.state.surfaceTexture === false
+    && /texture=0/.test(T.tileQuery()), T.tileQuery());
+  sandbox.document.getElementById('surface-texture').checked = true;
+  sandbox.document.getElementById('surface-texture').fire('change');
+  sandbox.document.getElementById('map-contrast').value = '1.5';
+  sandbox.document.getElementById('map-contrast').fire('input');
+  check('对比度 is part of the tile request', /contrast=1\.50/.test(T.tileQuery()),
+    T.tileQuery());
+  sandbox.document.getElementById('low-sun-static').checked = true;
+  sandbox.document.getElementById('low-sun-static').fire('change');
+  check('低角度静态 uses the local relief mosaic and high contrast',
+    /relief=1/.test(T.tileQuery()) && /contrast=1\.60/.test(T.tileQuery())
+    && T.state.lightingOn === false && T.state.earthshine === false,
+    T.tileQuery());
+  const direction = sandbox.document.getElementById('low-sun-direction');
+  direction.value = 'E';
+  direction.fire('change');
+  check('low-angle light direction is selectable', /relief_dir=E/.test(T.tileQuery()),
+    T.tileQuery());
+  sandbox.document.getElementById('low-sun-static').checked = false;
+  sandbox.document.getElementById('low-sun-static').fire('change');
+
+  const ephemerisChoices = sandbox.document.getElementById('map-ephemeris-choice').children;
+  check('星历 select is built from kernels without a switch button',
+    ephemerisChoices.length === 3 && !sandbox.document.getElementById('map-ephemeris-apply'));
+  console.log('');
+  console.log('the elevation overlay is opt-in');
+  {
+    const toggle = sandbox.document.getElementById('overlay-toggle');
+    const contours = dom.byId['overlay-contours'];
+    const colors = dom.byId['overlay-colors'];
+    const pressed = (button) => button.getAttribute('aria-pressed') === 'true';
+    check('the overlay heading is an accessible master button',
+      toggle.tagName === 'BUTTON' && !pressed(toggle));
+    check('both layer buttons reflect a hidden overlay',
+      !pressed(contours) && !pressed(colors));
+    contours.fire('click');
+    check('the contour button can show its layer directly',
+      T.state.overlayOn && pressed(contours) && !pressed(colors)
+      && new URLSearchParams(T.overlayQuery()).get('alpha') === '0');
+    colors.fire('click');
+    toggle.fire('click');
+    toggle.fire('click');
+    check('turning it on feeds the overlay pass',
+      T.state.overlayOn && !dom.byId['overlay-options'].hidden);
+    contours.fire('click');
+    check('color-only omits contour ink and remembers its opacity',
+      new URLSearchParams(T.overlayQuery()).get('line_alpha') === '0'
+      && !pressed(contours) && dom.byId['overlay-line-alpha'].value === '0.86');
+    toggle.fire('click');
+    toggle.fire('click');
+    check('the master switch restores the chosen layers', pressed(colors) && !pressed(contours));
+    contours.fire('click');
+    colors.fire('click');
+    check('lines-only omits color and preserves line opacity',
+      new URLSearchParams(T.overlayQuery()).get('alpha') === '0'
+      && new URLSearchParams(T.overlayQuery()).get('line_alpha') === '219');
+    colors.fire('click');
+    for (const projection of ['globe', 'mercator']) {
+      dom.byId.projection.value = projection;
+      dom.byId.projection.fire('change');
+      check(projection + ' keeps the active overlay and both switches',
+        !toggle.disabled && T.state.overlayOn && pressed(contours) && pressed(colors)
+        && !dom.byId['overlay-options'].hidden);
+    }
+    toggle.fire('click');
+    check('turning it off hides the options', !T.state.overlayOn && dom.byId['overlay-options'].hidden);
+    sandbox.document.getElementById('projection').value = 'equirect';
+    sandbox.document.getElementById('projection').fire('change');
+    const query = T.overlayQuery();
+    check('the overlay query carries the atlas defaults',
+      /min=-8/.test(query) && /max=10/.test(query)
+      && /alpha=112/.test(query)
+      && /palette=jet/.test(query) && /offset=0/.test(query), query);
+    const intervalInput = dom.byId['overlay-interval'];
+    const intervalKm = () => new URLSearchParams(T.overlayQuery()).get('interval_km');
+    const {zoom, scale, width, height, projection} = T.state;
+    const globeZoom = T.state.globe.zoom;
+    T.state.zoom = 0;
+    T.state.width = 512;
+    T.state.scale = 1;
+    check('the blank contour interval shows Auto and uses the initial view scale',
+      intervalInput.value === '' && intervalInput.getAttribute('placeholder') === '自动'
+      && intervalKm() === '0.5');
+    intervalInput.value = '250';
+    intervalInput.fire('input');
+    T.state.scale = 16;
+    check('a manual contour interval stays fixed as the map zooms', intervalKm() === '0.25');
+    intervalInput.value = '';
+    intervalInput.fire('input');
+    check('clearing the contour interval restores automatic spacing', intervalKm() === '0.1');
+    const steps = [1, 2, 4, 8, 16, 32].map((scale) => {
+      T.state.scale = scale;
+      return intervalKm();
+    });
+    check('automatic contour spacing steps by 100 m as the flat map zooms in',
+      steps.join(',') === '0.5,0.4,0.3,0.2,0.1,0.1', steps.join(','));
+    T.state.projection = 'globe';
+    T.state.height = 512;
+    T.state.globe.zoom = 1;
+    const globalInterval = intervalKm();
+    T.state.globe.zoom = 8;
+    check('automatic spacing follows the globe zoom independently of the flat zoom',
+      globalInterval === '0.4' && intervalKm() === '0.1');
+    Object.assign(T.state, {zoom, scale, width, height, projection});
+    T.state.globe.zoom = globeZoom;
+    check('the overlay panel is direct, with three draggable handles',
+      !/叠加层设置/.test(html)
+      && !!sandbox.document.getElementById('overlay-height-track')
+      && !!sandbox.document.getElementById('overlay-color-track')
+      && !!sandbox.document.getElementById('overlay-handle-min')
+      && !!sandbox.document.getElementById('overlay-handle-max')
+      && !!sandbox.document.getElementById('overlay-handle-offset')
+      && !!sandbox.document.getElementById('overlay-color-gradient'));
+    check('等高线距 and 等高线精度 share one row, 分级 sits by 颜色方案',
+      html.indexOf('等高线距 m') < html.indexOf('等高线精度')
+      && html.indexOf('等高线精度') < html.indexOf('颜色方案')
+      && html.indexOf('颜色方案') < html.indexOf('id="overlay-scale"'));
+    check('the contour sampling precision is part of the query',
+      /contour_scale=0/.test(T.overlayQuery()), T.overlayQuery());
+    sandbox.document.getElementById('overlay-reverse').fire('click');
+    check('颜色反向 reaches the overlay request', /reverse=1/.test(T.overlayQuery()),
+      T.overlayQuery());
+    sandbox.document.getElementById('overlay-lock-height').fire('click');
+    check('锁定当前高度 stops automatic range updates',
+      T.state.overlayRangeManual === true
+      && sandbox.document.getElementById('overlay-lock-height')
+        .getAttribute('aria-pressed') === 'true');
+    sandbox.document.getElementById('overlay-lock-height').fire('click');
+    check('the elevation overlay uses the atlas-like jet ramp by default',
+      /<option value="jet" selected>/.test(html)
+      && /\|\| 'jet'/.test(mapScript));
+    check('the gazetteer fields are shown by their English names',
+      /meta\['Approval Status'\]/.test(mapScript)
+      && /Approval Status/.test(mapScript)
+      && !/批准状态/.test(mapScript));
+  }
+
+  {
+    const saved = Object.fromEntries(
+      ['scale', 'width', 'height', 'zoom', 'centerLon', 'centerLat', 'overlayTiles']
+        .map((key) => [key, T.state[key]]));
+    Object.assign(T.state, {
+      width: 411, height: 289, scale: 0.713, zoom: 1, centerLon: 3, centerLat: 3,
+      overlayTiles: new Map(),
+    });
+    const drawCalls = [];
+    vm.runInContext(`(() => {
+      for (let y = 0; y < 2; y += 1) {
+        for (let x = 0; x < 4; x += 1) {
+          state.overlayTiles.set(tileKey(1, x, y) + '|' + overlayQuery(),
+            { image: {}, ready: true });
+        }
+      }
+    })()`, sandbox);
+    const context = vm.runInContext('ctx', sandbox);
+    const drawImage = context.drawImage;
+    context.drawImage = (image, x, y, w, h) => drawCalls.push({ x, y, w, h });
+    try {
+      vm.runInContext('drawOverlayTiles()', sandbox);
+    } finally {
+      context.drawImage = drawImage;
+      Object.assign(T.state, saved);
+    }
+    const first = drawCalls[0];
+    check('flat overlays meet at shared pixels without blending twice at fractional zoom',
+      !!first && drawCalls[1]?.x === first.x + first.w
+      && drawCalls.find((tile) => tile.x === first.x && tile.y > first.y)?.y === first.y + first.h,
+      JSON.stringify(drawCalls.slice(0, 5)));
+  }
+
+  console.log('');
+  console.log('a projection change keeps the view');
+  {
+    const saved = {
+      width: T.state.width, height: T.state.height, zoom: T.state.zoom,
+      scale: T.state.scale, centerLon: T.state.centerLon,
+      centerLat: T.state.centerLat,
+      globe: { ...T.state.globe },
+    };
+    T.state.width = 900;
+    T.state.height = 700;
+    T.state.zoom = 0;
+    T.state.scale = 0.8;
+    T.state.centerLon = 37;
+    T.state.centerLat = -18;
+    T.transferViewBetweenProjections('equirect', 'globe');
+    check('flat to globe carries the centre and relative zoom',
+      Math.abs(T.state.globe.lon - 37) < 1e-9
+      && Math.abs(T.state.globe.lat + 18) < 1e-9
+      && T.state.globe.zoom > 0,
+      JSON.stringify(T.state.globe));
+    T.transferViewBetweenProjections('globe', 'mercator');
+    check('globe back to flat restores the same scale and centre',
+      Math.abs(T.state.centerLon - 37) < 1e-9
+      && Math.abs(T.state.centerLat + 18) < 1e-9
+      && Math.abs(T.state.scale - 0.8) < 1e-6,
+      JSON.stringify({ lon: T.state.centerLon, lat: T.state.centerLat,
+        scale: T.state.scale }));
+    Object.assign(T.state, {
+      width: saved.width, height: saved.height, zoom: saved.zoom,
+      scale: saved.scale, centerLon: saved.centerLon,
+      centerLat: saved.centerLat, globe: saved.globe,
+    });
+  }
+
+  console.log('');
   console.log('captions are laid out by weight tier');
   {
     const feature = (cls, diameter, name) => ({ class: cls, diameter_km: diameter, name_en: name });
@@ -819,10 +1078,13 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       T.labelTier(feature('basin', 200)) === 0
       && T.labelTier(feature('lunar100', 1)) === 0
       && T.labelTier(feature('libration', 1)) === 0);
-    check('maria are tier 1 and the named terrain families tier 2',
+    check('named tracts are tier 1 and large craters tier 2',
       T.labelTier(feature('mare', 200)) === 1
-      && T.labelTier(feature('lacus', 30)) === 2
+      && T.labelTier(feature('lacus', 30)) === 1
+      && T.labelTier(feature('palus', 30)) === 1
       && T.labelTier(feature('crater', 120, 'Ptolemaeus')) === 2);
+    check('a hidden-priority row rises above its class',
+      T.labelTier({ ...feature('crater', 10, 'Tycho'), priority: true }) === 1);
     check('ordinary craters are tier 3 and small satellites tier 4',
       T.labelTier(feature('crater', 60, 'Arago')) === 3
       && T.labelTier(feature('crater', 10, 'Arago A')) === 4);
@@ -1049,6 +1311,29 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     check('outside the disc is left transparent for the canvas background',
       out[3] === 0 && out[(width * height - 1) * 4 + 3] === 0);
 
+    const overlay = new Uint8ClampedArray(source.length);
+    // One semi-transparent tile column beside a fully transparent one.
+    for (let i = 0; i < source.length; i += 4) {
+      overlay[i] = 240;
+      overlay[i + 3] = (i / 4) % sourceWidth < sourceWidth / 2 ? 128 : 0;
+    }
+    const tinted = new Uint8ClampedArray(out.length);
+    T.paintGlobeBase(tinted, width, height, source, sourceWidth, sourceHeight, 1, null, 1, overlay);
+    let blended = 0, clear = 0, errors = 0;
+    for (let y = 0; y < height; y += 5) {
+      for (let x = 0; x < width; x += 5) {
+        const idx = (y * width + x) * 4;
+        if (!out[idx + 3]) { if (tinted[idx + 3]) errors += 1; continue; }
+        const geo = T.screenToLonLat(x + 0.5, y + 0.5);
+        const alpha = geo.lon < 0 ? 128 / 255 : 0;
+        if (alpha) blended += 1; else clear += 1;
+        if (Math.abs(tinted[idx] - (out[idx] * (1 - alpha) + 240 * alpha)) > 1
+            || Math.abs(tinted[idx + 2] - out[idx + 2] * (1 - alpha)) > 1) errors += 1;
+      }
+    }
+    check('the globe composites the overlay at the same ground coordinate and clips the limb',
+      blended > 0 && clear > 0 && errors === 0, String(errors));
+
     const halfWidth = 100;
     const halfHeight = 80;
     const half = new Uint8ClampedArray(halfWidth * halfHeight * 4);
@@ -1149,6 +1434,16 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     T.state.language = 'en';
     check('English alone is unchanged', T.featureName(feature) === 'Abbe',
       T.featureName(feature));
+    T.state.language = 'zh';
+    const satellite = {
+      class: 'crater', name_en: 'Clavius P', name_zh: '克拉维斯坑P',
+    };
+    T.state.craterSuffix = false;
+    check('a satellite caption drops the class word and keeps the letter',
+      T.featureName(satellite) === '克拉维斯 P', T.featureName(satellite));
+    T.state.craterSuffix = true;
+    check('and the suffix goes after the letter, not before it',
+      T.featureName(satellite) === '克拉维斯 P坑', T.featureName(satellite));
     T.state.language = saved.language;
     T.state.craterSuffix = saved.craterSuffix;
   }
@@ -1191,6 +1486,22 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       hit.left, hit.top, hit.right, hit.bottom]));
     check('selecting a feature leaves every caption box where it was',
       before === after, `${before} -> ${after}`);
+    T.selectFeature({
+      class: 'crater', name_en: 'Meta', name_zh: '资料', lon: 0, lat: 0,
+      diameter_km: 10, feature_id: '123', meta: {
+        'Approval Status': 'Adopted by IAU', Reference: 'Ref text',
+        Origin: 'Origin text',
+      },
+    });
+    const info = sandbox.document.getElementById('selection-info');
+    const metaHeading = info.children.find((node) => node.tagName === 'H2');
+    const metaList = info.children.find((node) => node.tagName === 'DL'
+      && String(node.className).includes('facts'));
+    check('Status and Origin starts collapsed', !!metaHeading
+      && metaHeading.textContent === 'Status and Origin'
+      && !!metaList && metaList.hidden === true);
+    metaHeading.fire('click');
+    check('Status and Origin expands on click', metaList.hidden === false);
     T.selectFeature(null);
     const cleared = JSON.stringify(T.state.labelHits.map((hit) => [hit.feature.name_en,
       hit.left, hit.top, hit.right, hit.bottom]));
@@ -1316,9 +1627,19 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const fine = T.graticuleStep();
     check('the globe graticule adapts to the globe zoom, not the tile zoom',
       coarse === 60 && fine === 15, `${coarse} / ${fine}`);
+    const spacing = dom.byId['graticule-spacing'];
+    spacing.value = '6';
+    spacing.fire('input');
+    for (const projection of ['globe', 'mercator', 'equirect']) {
+      T.state.projection = projection;
+      check(projection + ' uses the selected five-degree grid on both axes',
+        T.graticuleStep() === 5 && T.graticuleParallels(5).includes(-85)
+        && dom.byId['graticule-spacing-value'].textContent === '5°');
+    }
+    spacing.value = '0';
+    spacing.fire('input');
     T.state.projection = savedProjection;
     T.state.globe.zoom = savedGlobe;
-    T.state.marksOn = true;
     T.state.marks.graticule = true;
     T.state.width = 1200;
     T.state.height = 800;
@@ -1463,6 +1784,14 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
                         diameter_km: 100, lon: 1, lat: 0 };
     T.state.features = [parent, satellite];
     T.state.density = { crater: 0.5 };
+    const samples = ['mare', 'lacus', 'sinus', 'palus', 'basin', 'lunar100',
+      'libration', 'crater', 'mons'].map((key) => ({ class: key, priority: key === 'crater' }));
+    T.state.density = Object.fromEntries(samples.map((feature) => [feature.class, 0]));
+    T.state.emphasis.add('mons');
+    check('zero density hides every automatic feature including tier zero and emphasized classes',
+      samples.every((feature) => !T.densityPasses(feature)));
+    T.state.emphasis.delete('mons');
+    T.state.density = { crater: 0.5 };
     const kept = T.densityGateSet();
     check('50% keeps the tier-3 parent and drops the tier-4 satellite',
       kept.has(parent) && !kept.has(satellite),
@@ -1594,15 +1923,11 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   console.log('测量工具：线、圆与数值');
   {
     const button = dom.byId['map-measure'];
-    check('the top bar carries a measuring button', Boolean(button));
-    const topBar = html.slice(html.indexOf('<header'), html.indexOf('</header>'));
-    check('and it lives in the header', /id="map-measure"/.test(topBar));
-    const densityAt = html.indexOf('id="label-density"');
-    const measureAt = html.indexOf('id="map-measure"');
-    const fullAt = html.indexOf('id="map-fullscreen"');
-    check('the measure button sits to the right of the density slider',
-      densityAt > 0 && measureAt > densityAt && measureAt < fullAt,
-      `${densityAt} -> ${measureAt} < ${fullAt}`);
+    const bar = html.slice(html.indexOf('id="map-label-bar"'), html.indexOf('id="annot-detail"'));
+    check('the ruler button sits immediately after annotation reset',
+      /id="map-label-reset"[^>]*>复位<\/button>\s*<button[^>]*id="map-measure"[^>]*aria-label="测量"[^>]*>\s*<svg/.test(bar));
+    check('fullscreen has an accessible icon button',
+      /id="map-fullscreen"[^>]*aria-label="全屏"[^>]*>\s*<svg/.test(html));
     check('the density slider allows 300% and the MAX notch',
       /id="label-density"[^>]*max="4"/.test(html));
     check('the coordinate pair reads latitude first',
@@ -1762,6 +2087,17 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     T.state.zoom = 2;
     T.state.centerLon = 0;
     T.state.centerLat = 0;
+    const traced = {
+      kind: 'line',
+      path: [[0, 0], [5, 5]],
+      paths: [[[0, 0], [1, 1], [2, 1]], [[3, 3], [4, 4]]],
+    };
+    const tracedSegments = T.projectOutlineSegments(traced, true);
+    check('the painter keeps the two source line parts separate',
+      tracedSegments?.length === 2 && tracedSegments[0].length === 3
+      && tracedSegments[1].length === 2);
+    check('the caption still gets its own path',
+      T.projectOutlineSegments(traced)?.[0].length === 2);
     T.state.linearOutlines = true;
     T.state.mountainOutlines = false;
     check('山脉轮廓 can be switched off on its own',
@@ -1774,7 +2110,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     T.state.linearOutlines = true;
     // 山脉 now carries the closed IAU ring beside its text path: the painter
     // must draw the ring, and the ring is an area outline rather than a line.
-    const ringMountain = {
+    const closedMountain = {
       feature: {
         class: 'mons', lon: 2, lat: 2, diameter_km: 100,
         outline: {
@@ -1787,7 +2123,21 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     };
     T.state.linearOutlines = false;
     check('a closed mountain ring is drawn as an area outline, not hidden as a line',
-      T.drawFeatureOutline(ringMountain) === true);
+      T.drawFeatureOutline(closedMountain) === true);
+    const craterOnly = dom.byId['crater-only-outlines'];
+    craterOnly.fire('click');
+    const crater = { ...mountain, feature: { ...mountain.feature, class: 'crater',
+      outline: { kind: 'circle', radius_km: 50 } } };
+    const basinItem = { ...mountain, feature: { ...mountain.feature, class: 'basin', outline: null } };
+    check('crater-only keeps crater rims and suppresses catalogue and diameter outlines',
+      T.drawFeatureOutline(crater) && !T.drawFeatureOutline(basinItem)
+      && !T.drawFeatureOutline(closedMountain));
+    const beforeLines = drawn.lines, beforeArcs = drawn.arcs;
+    T.drawFeatureMarker({ ...mountain, screen: { x: 600, y: 400 }, marker: 3 });
+    check('a mountain with its outline hidden paints three triangle vertices',
+      drawn.lines === beforeLines + 3 && drawn.arcs === beforeArcs);
+    craterOnly.fire('click');
+    check('restoring all outlines restores the mountain ring', T.drawFeatureOutline(closedMountain));
     const ringAnchor = T.visibleOutlineAnchor({
       class: 'mons', lon: 40, lat: 0,
       outline: {
@@ -1800,22 +2150,22 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       !!ringAnchor && ringAnchor.x > 0 && ringAnchor.x < T.state.width,
       JSON.stringify(ringAnchor));
     T.state.linearOutlines = true;
-    const ringSegments = T.projectOutlineSegments(ringMountain.feature.outline, true);
-    const pathSegments = T.projectOutlineSegments(ringMountain.feature.outline);
+    const ringSegments = T.projectOutlineSegments(closedMountain.feature.outline, true);
+    const pathSegments = T.projectOutlineSegments(closedMountain.feature.outline);
     check('the ring is the painted outline; the trace stays available separately',
       ringSegments && ringSegments[0].length === 5
       && pathSegments && pathSegments[0].length === 3,
       JSON.stringify({ ring: ringSegments && ringSegments[0].length,
                        path: pathSegments && pathSegments[0].length }));
-    // The caption follows the ring too: after the outline was fixed, a caption
-    // still running down the retired centreline read as the old shape.
+    // The caption follows the interior centreline, not the painted ring: the
+    // ring is the mountain's edge, the centreline is where its name belongs.
     const follow = {
       feature: {
         id: 99123, class: 'mons', name_en: 'Ring Ridge', lon: 5, lat: 5,
         diameter_km: 500,
         outline: {
           kind: 'centerline',
-          path: [[4.5, 5], [5.5, 5]],
+          path: [[-20, 5], [20, 5]],
           ring: [[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]],
         },
       },
@@ -1829,9 +2179,34 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     T.state.labelShift = {};
     const followBox = T.textAlongPath(follow, 'AB', 12, '#ffffff', false);
     const followTrack = T.state.textTracks[T.textTrackKey(follow.feature)];
-    check('a mountain caption follows the new ring, not the old centreline',
-      !!followBox && !!followTrack && followTrack.length > 100,
-      JSON.stringify({ box: followBox, length: followTrack && followTrack.length }));
+    check('a mountain caption follows the interior centreline, not the ring',
+      !!followBox && !!followTrack && followTrack.length > 100
+      && followTrack.loop === false,
+      JSON.stringify({ box: followBox, length: followTrack && followTrack.length,
+                       loop: followTrack && followTrack.loop }));
+    const ringPath = [];
+    for (let index = 0; index <= 72; index += 1) {
+      const angle = 2 * Math.PI * index / 72;
+      ringPath.push([10 + 5 * Math.cos(angle), 10 + 5 * Math.sin(angle)]);
+    }
+    const closedRingCaption = {
+      feature: {
+        id: 99124, class: 'mons', name_en: 'Montes Ring', lon: 10, lat: 10,
+        diameter_km: 600,
+        outline: {
+          kind: 'centerline', path: ringPath, path_closed: true,
+          ring: ringPath,
+        },
+      },
+      screen: { x: 300, y: 300 }, radius: 40, marker: 3, tier: 2,
+    };
+    const ringBox = T.textAlongPath(closedRingCaption, 'RING', 12, '#ffffff', false);
+    const ringTrack = T.state.textTracks[T.textTrackKey(closedRingCaption.feature)];
+    check('a closed mountain ring typesets round the ring, not across it',
+      !!ringBox && !!ringTrack && ringTrack.loop === true
+      && ringTrack.length > 100,
+      JSON.stringify({ box: ringBox, loop: ringTrack && ringTrack.loop,
+                       length: ringTrack && ringTrack.length }));
     T.state.textFollow = savedText.textFollow;
     T.state.textTracks = savedText.textTracks;
     T.state.labelShift = savedText.labelShift;
@@ -1845,6 +2220,46 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     T.state.outlineStyle = 'solid';
     check('a basin without a catalogue outline falls back to its diameter circle',
       T.drawFeatureOutline(basin) === true);
+    {
+      T.state.outlines = true;
+      const crater = {
+        feature: {
+          id: 99200, class: 'crater', name_en: 'Ring Crater', name_zh: '环坑',
+          lon: 10, lat: 10, diameter_km: 50,
+          outline: { kind: 'circle', radius_km: 25, radius_deg: 0.45 },
+        },
+        screen: { x: 300, y: 220 }, anchor: null, partial: false,
+        radius: 40, marker: 4, tier: 2, kmPerPixel: 1,
+      };
+      const placement = T.layoutFeatureLabel(crater, [], false);
+      const centreX = placement && (placement.box.left + placement.box.right) / 2;
+      const centreY = placement && (placement.box.top + placement.box.bottom) / 2;
+      check('an outlined crater puts its caption in the middle of the rim',
+        !!placement && placement.align === 'center'
+        && Math.abs(centreX - 300) < 1 && Math.abs(centreY - 220) < 1,
+        JSON.stringify({ align: placement && placement.align, centreX, centreY }));
+      const pointCrater = {
+        ...crater,
+        feature: { ...crater.feature, id: 99201, name_en: 'Dot Crater' },
+        radius: 1.0,
+      };
+      const pointPlacement = T.layoutFeatureLabel(pointCrater, [], false);
+      check('a crater too small to draw a rim keeps its caption on the right',
+        !!pointPlacement && pointPlacement.align === 'left',
+        JSON.stringify({ align: pointPlacement && pointPlacement.align }));
+      const pointFeature = {
+        feature: {
+          id: 99202, class: 'crater', name_en: 'Dome', name_zh: '穹丘',
+          lon: 10, lat: 10, diameter_km: 100,
+        },
+        screen: { x: 300, y: 220 }, anchor: null, partial: false,
+        radius: 2, marker: 4, tier: 3, kmPerPixel: 1,
+      };
+      const pointLabel = T.layoutFeatureLabel(pointFeature, [], false);
+      check('an ordinary point caption beside its marker gets no leader',
+        !!pointLabel && !pointLabel.leader,
+        JSON.stringify({ leader: pointLabel && pointLabel.leader }));
+    }
     const longRille = {
       class: 'rima', lon: 170, lat: 0, diameter_km: 100,
       outline: { kind: 'line', path: [[0, 0], [1, 0]] },

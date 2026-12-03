@@ -140,6 +140,7 @@ def rise_set_transit(
     RiseSetEvents
         ``rise_utc`` / ``set_utc`` may be ``None`` when no crossing occurs
         within the window (polar day/night or a circumpolar Moon).
+        ``next_rise_utc`` is the first future rise after the cycle's rise.
     """
     observer = Observer.from_value(observer)
     if isinstance(mode, RiseSetMode):
@@ -189,7 +190,7 @@ def rise_set_transit(
     # ---- 2. rise / set crossings around that transit ----------------------
     span = search_hours * SECONDS_PER_HOUR
     grid = np.arange(
-        transit_et - span, transit_et + span + event_step_s, event_step_s
+        transit_et - span, max(et_ref, transit_et) + span + event_step_s, event_step_s
     )
     elev = _elevation_grid(grid, observer)
     above = elev - threshold
@@ -212,15 +213,17 @@ def rise_set_transit(
             )
             break
 
-    # ---- 3. next rise / next set relative to the reference instant --------
+    # The following rise must be in the future and distinct from this cycle's rise.
     next_rise_et: Optional[float] = None
+    after = max(et_ref, rise_et) if rise_et is not None else et_ref
     for index in range(0, grid.size - 1):
-        if grid[index] < et_ref:
+        if grid[index + 1] <= after or not (above[index] < 0.0 <= above[index + 1]):
             continue
-        if above[index] < 0.0 <= above[index + 1]:
-            next_rise_et = _crossing(
-                observer, threshold, float(grid[index]), float(grid[index + 1])
-            )
+        crossing = _crossing(
+            observer, threshold, float(grid[index]), float(grid[index + 1])
+        )
+        if crossing > after + 0.001:
+            next_rise_et = crossing
             break
 
     next_set_et: Optional[float] = None

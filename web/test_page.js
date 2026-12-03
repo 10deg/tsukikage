@@ -22,7 +22,7 @@ const html = readStatic('index.html');
 
 /* The names this harness drives, gathered out of app.js by the shared loader. */
 const EXPORTS = ['state', 'views', 'setZoom', 'setResultTab', 'setTrainTab',
-  'setExperimentSort',
+  'setExperimentSort', 'stepObservationTime',
   'saveDisk', 'selectFeature', 'refreshLabels', 'activeClasses', 'diskPixels',
   'processingPayload', 'drawPhaseStrip', 'phaseShape', 'orientation',
   'mirroredPlan', 'buildClassToggles', 'loadFeatureIndex', 'matchFeatures',
@@ -35,10 +35,10 @@ const EXPORTS = ['state', 'views', 'setZoom', 'setResultTab', 'setTrainTab',
   'syncTerrainSourceFromRegion', 'selectionInsidePatch',
   'DEFAULT_OFF_CLASSES', 'animationRequest',
   'animationRenderSize', 'animationOutputPixels', 'animationSkyKm',
-  'setLabelControls', 'syncResolutionPicker', 'previewPixels',
+  'setLabelControls', 'syncResolutionPicker', 'previewPixels', 'syncDiskPreviewModes',
   'loadEphemeris', 'applyEphemeris',
   'setCalculatorColumnWidth',
-  'applySettings', 'centrePlacement', 'setAllClasses',
+  'applySettings', 'centrePlacement', 'setAllClasses', 'diskGenerateWidth',
   'eyepieceSettings', 'applyEyepiece', 'renderEvents', 'setEventVisibleOnly', 'setProcTab',
   'buildEventKinds', 'drawViewLabels', 'composeImage', 'labelEdits', 'labelHidden', 'labelClass',
   'resetLabelClass', 'resetAllLabelEdits', 'labelKey', 'ruler',
@@ -57,7 +57,7 @@ const EXPORTS = ['state', 'views', 'setZoom', 'setResultTab', 'setTrainTab',
   'measureDistanceKm', 'measureCirclePoint', 'measureSchedule', 'drawMeasureChart',
   'litCentreFromPixels', 'skyAutoCloseup', 'skyTargetView', 'skyGrowAspect',
   'imageToScreen',
-  'skyFitAspectFromAz', 'skyEdgeAt', 'skyPlaceLabels', 'skySeries', 'skyOptions',
+  'skyFitAspectFromAz', 'skyEnsureView', 'skyPlotLayout', 'skyEdgeAt', 'skyPlaceLabels', 'skySeries', 'skyOptions',
   'skyLabelItems', 'saveSkyPng', 'drawSky', 'fillMoonInfo', 'eclipseReadout',
   'skyPaintEclipseMoon', 'openEventWindow', 'closeEventWindow', 'occultationTimeBoxes', 'applyOccultationTick',
   'eventCsvText', 'eventsFromCsv', 'eventRowFromForecast',
@@ -70,7 +70,7 @@ const EXPORTS = ['state', 'views', 'setZoom', 'setResultTab', 'setTrainTab',
   'renderEventWindowRows', 'paintCoordReadout', 'addManualMark',
   'manualHitTest', 'clearManualMarks', 'overlay',
   'drawDisk', 'drawSelection', 'drawGlobeSelection',
-  'globeSelectionGeometry', 'globePixelFromDirection', 'paintTextAlongPath', 'drawGlobeMagnifier',
+  'globeSelectionGeometry', 'globePixelFromDirection', 'paintTextAlongPath', 'drawGroundMagnifier',
   'globeSelectionScreen', 'globeSelectionHit', 'resizeGlobeSelectionByEdge',
   'TEXT_FOLLOW_CLASSES',
   'openNakedEye', 'closeNakedEye', 'nakedEyePixels', 'nakedEyePayload',
@@ -172,7 +172,7 @@ function context2d() {
   ctx.createImageData = (w, h) => ({
     data: new Uint8ClampedArray((w || 0) * (h || 0) * 4), width: w, height: h,
   });
-  ctx.putImageData = () => {};
+  ctx.putImageData = (image) => { drawn.imageData = image; };
   ctx.createLinearGradient = () => ({ addColorStop: noop });
   ctx.createRadialGradient = () => ({ addColorStop: noop });
   return ctx;
@@ -490,6 +490,8 @@ const document = {
 
 const requests = [];
 const diskImage = 'data:image/png;base64,disk';
+let slowDiskWidth;
+let finishSlowDiskDecode;
 const regionImage = 'data:image/png;base64,region';
 /* One picture per radiance component: sunlight and earthshine are twelve
    magnitudes apart, so a component request is a different exposure of the same
@@ -508,6 +510,18 @@ const FEATURES = [
   { en: 'Clavius', zh: '克拉维斯', lat: -58.4, lon: -14.4, km: 231, class: 'crater' },
   { en: 'Rima Hyginus', zh: '许癸努斯月溪', lat: 7.4, lon: 7.8, km: 220, class: 'rima' },
 ];
+const CLAIR_EVENTS = [
+  { kind: 'clair:aries_hoofprint', title: "Aries' Hoofprint（Black lips）",
+    label: "0°·Aries' Hoofprint（Black lips）" },
+  { kind: 'clair:lunar_x_v', title: 'Lunar X/V', label: '358°·Lunar X/V' },
+  { kind: 'clair:platos_hook', title: "Plato's Hook", label: "—·Plato's Hook" },
+];
+const EPHEMERIS_OPTIONS = [
+  { id: 'recent', label: 'DE440', mode: 'recent', file: null },
+  { id: 'long', label: 'DE441', mode: 'long', file: null },
+  { id: 'file:de442s.bsp', label: 'de442s.bsp', mode: 'custom', file: 'de442s.bsp' },
+];
+let ephemerisChoice = EPHEMERIS_OPTIONS[0];
 
 function planFor(body) {
   const width = (body.preview && body.preview.width) || 900;
@@ -529,19 +543,30 @@ function respond(url, body) {
   if (url === '/api/health') {
     return { ok: true, limits: { preview_px: 3000, output_px: 10000, disk_px: 10000,
                                  min_px: 64, terrain_km_per_px: 0.11845058759433393,
-                                 label_outline_px: 9, cpu_count: 8 },
+                                 label_outline_px: 9, cpu_count: 8, auto_band_workers: 6 },
              data_sources: SOURCES };
   }
   if (url === '/api/ephemeris') {
-    const custom = body && body.mode === 'custom';
+    if (body.mode) {
+      const choice = EPHEMERIS_OPTIONS.find(item => item.mode === body.mode && item.file === body.file);
+      if (!choice || choice.mode === 'long') return { error: '星历内核暂不可用' };
+      ephemerisChoice = choice;
+    }
     return {
-      mode: custom ? 'custom' : 'recent',
-      label: custom ? '自定义' : 'DE440',
-      file: custom ? (body.file || 'de442s.bsp') : null,
-      path: custom ? `/kernels/${body.file || 'de442s.bsp'}` : null,
-      kernel_dir: '/kernels',
-      choices: [{ name: 'de442s.bsp', path: '/kernels/de442s.bsp' }],
-      loaded: custom ? ['de440s.bsp', body.file || 'de442s.bsp'] : ['de440s.bsp'],
+      mode: ephemerisChoice.mode,
+      label: ephemerisChoice.mode === 'custom' ? '自定义' : ephemerisChoice.label,
+      file: ephemerisChoice.file,
+      available: EPHEMERIS_OPTIONS,
+    };
+  }
+  if (url === '/api/clair-obscur' || url === '/api/clair-obscur/refresh') {
+    return { events: CLAIR_EVENTS };
+  }
+  if (url === '/api/clair-obscur/editor') {
+    const rows = body.rows || [{ original: 'lunar_x_v', values: { 事件: 'Lunar X/V', 余经度: '358' } }];
+    return {
+      columns: ['事件', '余经度'], revision: 'test-catalogue', rows,
+      ...(body.action ? { catalogue: { events: CLAIR_EVENTS } } : {}),
     };
   }
   if (url === '/api/source') {
@@ -577,7 +602,7 @@ function respond(url, body) {
                   OffsetSDR: '0.015625', OffsetHDR: '0.015625' },
       width, height: width, stops: body.hdr.stops,
     } : undefined;
-    return { image: diskImage, hdr, geometry: {
+    return { image: diskImage + width, hdr, geometry: {
       when_utc: '2026-05-25T07:30:00+00:00', distance_km: 384400,
       /* The server computes the Chinese calendar from the ephemeris.  This
          label is the real one for that instant; an age-based estimate would
@@ -825,6 +850,13 @@ function respond(url, body) {
     };
   }
   if (url === '/api/events') {
+    if (body.kind === 'today') {
+      return {
+        kind: 'today', date: '2026-05-25',
+        events: [{ kind: 'cheshire_moon', label: 'Cheshire Moon',
+          when_utc: '2026-05-25T07:30:00+00:00', altitude_deg: 0.125, observable: true }],
+      };
+    }
     if (body.kind === 'planet_occultation') {
       return {
         kind: 'planet_occultation', start: body.start, end: body.end,
@@ -1007,6 +1039,25 @@ function respond(url, body) {
       })),
     };
   }
+  if (url === '/api/birthday') {
+    return {
+      libration_error_deg: body.error || 1,
+      reference: { illumination_percent: 69.6, libration_lon_deg: -4.7,
+        libration_lat_deg: 1.4 },
+      results: [
+        { date: '2026-06-24', local_time: '2026-06-24T15:30',
+          when_utc: '2026-06-24T07:30:00+00:00', score: 0.12,
+          illumination_percent: 69.5, phase_angle_deg: 47.8,
+          libration_lon_deg: -4.6, libration_lat_deg: 1.5,
+          diameter_arcmin: 31.4 },
+        { date: '2026-07-24', local_time: '2026-07-24T03:00',
+          when_utc: '2026-07-23T19:00:00+00:00', score: 0.31,
+          illumination_percent: 69.2, phase_angle_deg: 48.1,
+          libration_lon_deg: -4.5, libration_lat_deg: 1.6,
+          diameter_arcmin: 31.3 },
+      ],
+    };
+  }
   if (url === '/api/moon-report') {
     return { geometry: {
       when_utc: '2026-05-25T07:30:00+00:00', distance_km: 384400,
@@ -1045,6 +1096,12 @@ function respond(url, body) {
   }
   if (url === '/api/calculator') {
     const query = body.query || {};
+    if (query.target === 'landform_window') {
+      return {solar_altitudes_deg: query.point?.diameter_km ? [5, 18] : [3, 12],
+        items: [{start_utc: '2026-12-06T09:00:00+00:00', end_utc: '2026-12-06T10:00:00+00:00',
+          when_utc: '2026-12-06T09:30:00+00:00', direction: 'rise',
+          solar_altitude_deg: 7.1, altitude_deg: 29.2}]};
+    }
     return {
       reference_utc: '2026-05-25T07:30:00+00:00',
       window: { start_utc: '2026-04-25T07:30:00+00:00',
@@ -1116,9 +1173,26 @@ const SOURCES = {
 };
 
 const fetchCalls = [];
+let delayedEventKind;
+let finishDelayedEvent;
+let holdDiskFetch = false;
+let releaseHeldDisk;
 async function fetchStub(url, options) {
   const body = options && options.body ? JSON.parse(options.body) : {};
   fetchCalls.push({ url, body });
+  if (url === '/api/disk' && holdDiskFetch) {
+    holdDiskFetch = false;
+    await new Promise((resolve, reject) => {
+      releaseHeldDisk = resolve;
+      options.signal.addEventListener('abort', () => reject(options.signal.reason), {once: true});
+    });
+  }
+  if ((url === '/api/disk' || url === '/api/disk/export') && body.large_export?.download_only) {
+    return { ok: true, status: 200, blob: async () => new Blob(['export'], { type: 'image/jpeg' }) };
+  }
+  if (url === '/api/events' && body.kind === delayedEventKind) {
+    await new Promise(resolve => { finishDelayedEvent = resolve; });
+  }
   // The STL path deliberately falls back to the JSON endpoint in this harness
   // (a 404 from the binary endpoint), which is the old-server compatibility
   // path.  A GLB request gets a binary response with its info header.
@@ -1209,10 +1283,12 @@ class FakeImage {
   constructor() { this.width = 0; this.height = 0; }
   set src(value) {
     this._src = value;
-    const size = value === diskImage ? 1200 : 400;
+    const size = value.startsWith(diskImage) ? Number(value.slice(diskImage.length)) : 400;
     this.width = size;
     this.height = size;
-    setTimeout(() => { if (this.onload) this.onload(); }, 0);
+    const finish = () => this.onload?.();
+    if (value.startsWith(diskImage) && size === slowDiskWidth) finishSlowDiskDecode = finish;
+    else setTimeout(finish, 0);
   }
   get src() { return this._src; }
 }
@@ -1244,12 +1320,10 @@ const sandbox = {
   setTimeout, clearTimeout, setInterval, clearInterval,
   fetch: fetchStub,
   Image: FakeImage,
+  FileReader: class { readAsDataURL(file) { this.result = file.data; this.onload(); } },
   URLSearchParams,
   Event: class { constructor(type) { this.type = type; } },
-  AbortController: class {
-    constructor() { this.signal = { aborted: false }; }
-    abort() { this.signal.aborted = true; }
-  },
+  AbortController, DOMException,
   Blob: class { constructor(parts, options) { this.parts = parts; this.type = options && options.type; } },
   URL: { createObjectURL: () => 'blob:stub', revokeObjectURL() {} },
   atob: (text) => Buffer.from(text, 'base64').toString('binary'),
@@ -1285,13 +1359,13 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     fetchCalls.some((c) => c.url === '/api/settings/list'));
   check('the geometry from /api/disk landed in the state',
     T.state.geometry && T.state.geometry.angular_diameter_deg > 0.5);
-  /* 并行数 now starts on 自动: /api/health spells the host's own core count into
-     the field, and the *next* render carries it.  (The very first frame is asked
-     for before the health reply lands, so it still goes out as "let the library"
-     -- which is the same number of workers.) */
-  check('并行数 starts on the host\'s own core count',
-    document.getElementById('parallel').value === String(T.LIMITS.cpu_count),
-    document.getElementById('parallel').value);
+  const parallel = document.getElementById('parallel');
+  check('并行数 defaults to the balanced budget published by the server',
+    parallel.value === '' && parallel.placeholder === '自动（6）',
+    `${parallel.value} / ${parallel.placeholder}`);
+  const initialPreview = fetchCalls.filter((call) => call.url === '/api/disk').pop().body;
+  check('the initial preview uses the server defaults for workers and shadows',
+    initialPreview.parallel === null && initialPreview.preview.shadow_steps === undefined);
   set('parallel', T.LIMITS.cpu_count);
   fire('parallel', 'change');
   // 并行数 is read when a render is asked for, so ask for one.
@@ -1418,34 +1492,88 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   };
   const previewMenu = presets('preview-preset');
   const diskMenu = presets('disk-preset');
-  /* 5 of them: 模拟设置's km/px, the two size menus, 标注, and the disk preset --
-     plus the animation's own km/px row, which is marked data-own so re-copying
-     the ladder cannot duplicate it. */
-  check('every menu offers a way in by hand',
-    (html.match(/<option value="custom"/g) || []).length === 7,
-    (html.match(/<option value="custom"/g) || []).length);
-  check('the preview menu offers the sizes the page may ask for',
-    previewMenu.length >= 7 && previewMenu.every((px) => px <= T.LIMITS.preview_px),
-    previewMenu.join(','));
-  check('and tops out at 3000, the preview cap',
-    previewMenu.includes(3000) && !previewMenu.includes(4000) &&
-    !previewMenu.includes(5000) && T.LIMITS.preview_px === 3000,
-    T.LIMITS.preview_px);
-  check('the save menu stays inside the disk cap',
-    diskMenu.length >= 8 && diskMenu.every((px) => px <= T.LIMITS.disk_px),
-    diskMenu.join(','));
-  /* The full disk and the close-ups save through the same list of sizes: two
-     menus that disagreed about what "2000" means would be two products. */
+  const selectOptions = id => [...document.getElementById(id).options];
+  check('the full-disk save menu has a current frame and no custom row',
+    selectOptions('disk-preset').some(option => option.value === 'native')
+    && !selectOptions('disk-preset').some(option => option.value === 'custom'));
+  check('the close-up save and physical menus retain their presets',
+    ['out-preset', 'out-kmpx-preset', 'anim-kmpx-preset']
+      .every(id => selectOptions(id).some(option => option.value === 'custom')));
+  check('preview offers the native pyramid, the 3000 interpolation and six DEM modes',
+    previewMenu.includes(3000) && selectOptions('preview-preset').some(o => o.value === 'native')
+    && selectOptions('preview-preset').filter(o => o.value.startsWith('hi-'))
+      .map(o => o.value).join(',') === 'hi-3000,hi-4000,hi-5000,hi-6000,hi-8000,hi-10000');
   const regionMenu = presets('out-preset');
-  check('the two save menus offer the same sizes',
-    regionMenu.join(',') === diskMenu.join(','),
-    `${regionMenu.join(',')} vs ${diskMenu.join(',')}`);
-  check('and it is the list the page was asked for',
-    diskMenu.join(',') === '480,600,800,900,1000,1200,1400,1500,1600,1800,1920,2000,2160,2400,3840,4000,5000',
-    diskMenu.join(','));
+  check('the full-disk save ladder includes 3000–8000; the simulation save ladder is unchanged',
+    diskMenu.join(',') === '480,600,800,900,1000,1200,1400,1500,1600,1800,1920,2000,3000,4000,5000,6000,8000'
+    && regionMenu.join(',') === diskMenu.slice(0, 12).join(',') + ',2160,2400,3840,4000,5000');
   check('the saving row says what a pixel is worth on the ground',
     /^px（[\d.]+ (km|m)）$/.test(document.getElementById('disk-scale').textContent),
     document.getElementById('disk-scale').textContent);
+
+  console.log('');
+  console.log('a mirrored plan moves its paths and keeps the text upright');
+  {
+    const plan = {
+      frame: { width: 200, height: 100 },
+      font_px: 13,
+      items: [{
+        x: 20, y: 30, label_x: 30, label_y: 25, label_w: 40, label_h: 16,
+        label: '月溪', outline: [[10, 20], [30, 40]],
+        outline_path: [[10, 20], [30, 40]],
+        text_path: [[12, 22], [28, 38]],
+      }],
+    };
+    const turned = T.mirroredPlan(plan, 'horizontal');
+    const item = turned.items[0];
+    check('the anchor and both paths flip with the picture',
+      item.x === 180 && item.outline[0][0] === 190
+      && item.outline_path[0][0] === 190
+      && item.text_path[0][0] === 188
+      && item.label_x === 130,
+      JSON.stringify({ x: item.x, outline: item.outline[0],
+        path: item.outline_path[0], text: item.text_path[0],
+        label: item.label_x }));
+    check('the caption itself is not reversed',
+      item.label === '月溪' && item.label_y === 25);
+  }
+
+  console.log('');
+  console.log('the post-processing controls are in reading order');
+  {
+    const ids = ['gain', 'offset', 'gamma', 'brightness', 'contrast',
+      'saturation', 'noise-poisson', 'noise-gaussian', 'image-rotation'];
+    const order = ids.map((id) => html.indexOf(`id="${id}"`));
+    check('gain, offset, gamma, brightness, contrast, saturation, noise, rotation',
+      order.every((at) => at > 0) &&
+      order.every((at, index) => index === 0 || at > order[index - 1]),
+      order.join(','));
+  }
+
+  console.log('');
+  console.log('the page defaults');
+  check('auto refresh is enabled by default',
+    document.getElementById('auto-refresh').checked === true);
+  check('the preview opens at 1200 px',
+    document.getElementById('preview-px').value === '1200'
+    && document.getElementById('preview-preset').value === '1200');
+  check('both save resolutions open on 原始分辨率',
+    document.getElementById('disk-preset').value === 'native'
+    && document.getElementById('out-preset').value === 'native');
+  check('root default.conf has its own save buttons',
+    !!document.getElementById('settings-default')
+    && !!document.getElementById('preview-default'));
+  {
+    T.applySettings({ when: 'now', tz: '-5' });
+    const resolved = document.getElementById('when').value;
+    const expected = new Date(Date.now() - 5 * 3600 * 1000)
+      .toISOString().slice(0, 13);
+    check('a default of now resolves after the zone is applied',
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(resolved)
+      && resolved.slice(0, 13) === expected,
+      `${resolved} vs ${expected}`);
+    T.applySettings({ tz: '+8' });
+  }
 
   console.log('');
   console.log('the two resolution pickers');
@@ -1453,32 +1581,89 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
      invisible; the menu is a real <select> and the field follows it. */
   const previewPreset = document.getElementById('preview-preset');
   const previewField = document.getElementById('preview-px');
+  const diskRequests = () => fetchCalls.filter(call => call.url === '/api/disk');
+  set('auto-refresh', false);
+  const beforePreset = diskRequests().length;
   previewPreset.value = '2000';
   previewPreset.fire('change');
   check('picking a preview preset fills the number the page reads',
     previewField.value === '2000' && T.previewPixels() === 2000,
     `${previewField.value} / ${T.previewPixels()}`);
-  // The change re-renders, on the same debounce the other observer fields use.
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  check('and that is what the next render asks for',
-    fetchCalls.filter((c) => c.url === '/api/disk').pop().body.preview.width === 2000,
-    fetchCalls.filter((c) => c.url === '/api/disk').pop().body.preview.width);
-  previewPreset.value = 'custom';
+  check('manual refresh mode explains how to apply a resolution',
+    /2000 px，点「更新月面」应用/.test(document.getElementById('status').textContent)
+    && diskRequests().length === beforePreset);
+  fire('refresh', 'click');
+  await tick();
+  check('manual refresh requests the chosen size and replaces the canvas',
+    diskRequests().at(-1).body.preview.width === 2000
+    && document.getElementById('disk').width === 2000);
+  set('auto-refresh', true);
+  previewPreset.value = '1500';
   previewPreset.fire('change');
-  check('choosing 自定义 reveals the field instead of hiding it',
-    previewField.hidden === false);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  check('auto refresh requests and draws the new resolution',
+    diskRequests().at(-1).body.preview.width === 1500
+    && document.getElementById('disk').width === 1500);
+  set('auto-refresh', false);
+  check('the preview remains editable without a custom preset',
+    previewField.hidden === false && !previewPreset.options.some(option => option.value === 'custom'));
   previewField.value = '1234';
   T.syncResolutionPicker('preview-px', 'preview-preset');
-  check('and a number that is not on the menu keeps it on 自定义',
-    previewPreset.value === 'custom', previewPreset.value);
+  check('a typed custom number clears the preset selection',
+    previewPreset.value === '' && T.previewPixels() === 1234);
   previewField.value = '1500';
   T.syncResolutionPicker('preview-px', 'preview-preset');
-  check('while one that is on the menu selects it again',
-    previewPreset.value === '1500' && previewField.hidden === true,
-    `${previewPreset.value} / hidden=${previewField.hidden}`);
-  previewPreset.value = '1000';
-  previewPreset.fire('change');
+  check('a matching number selects its preset and stays editable',
+    previewPreset.value === '1500' && previewField.hidden === false);
+  T.syncDiskPreviewModes({native_px: 2310, hi: {'3000': 1, '4000': 0.5}});
+  check('Hi modes require a matching local DEM',
+    !previewPreset.options.find(o => o.value === 'hi-4000').disabled
+    && previewPreset.options.find(o => o.value === 'hi-5000').disabled);
+  set('preview-preset', 'hi-4000');
+  fire('preview-preset', 'change');
+  fire('refresh', 'click');
   await tick();
+  check('a Hi preset reaches the renderer with its distinct mode',
+    diskRequests().at(-1).body.preview.width === 4000
+    && diskRequests().at(-1).body.preview.mode === 'hi');
+  T.syncDiskPreviewModes({native_px: 4633, hi: {'3000': 1, '4000': 0.5, '5000': 0.25}});
+  check('a finer pyramid grays out redundant Hi choices and keeps the same width',
+    previewPreset.options.find(o => o.value === 'hi-3000').disabled
+    && previewPreset.options.find(o => o.value === 'hi-4000').disabled
+    && !previewPreset.options.find(o => o.value === 'hi-5000').disabled
+    && previewPreset.value === '4000' && T.previewPixels() === 4000);
+  fire('refresh', 'click');
+  await tick();
+  check('4000 uses the selected pyramid once the Hi option has been superseded',
+    diskRequests().at(-1).body.preview.width === 4000
+    && diskRequests().at(-1).body.preview.mode === 'pyramid');
+  T.syncDiskPreviewModes({native_px: 2310, hi: {'3000': 1, '4000': 0.5}});
+  set('preview-px', 9000);
+  fire('preview-px', 'change');
+  check('typed previews are capped at the pyramid and show the requested notice',
+    previewField.value === '2310' && previewPreset.value === ''
+    && document.getElementById('resolution-toast').textContent === '超出金字塔最高分辨率');
+  slowDiskWidth = 1600;
+  const widthBeforeStop = document.getElementById('disk').width;
+  const refreshLabel = document.getElementById('refresh-label');
+  set('preview-px', 1600);
+  fire('refresh', 'click');
+  await tick();
+  check('更新月面 becomes 终止 while a disk is decoding',
+    !!finishSlowDiskDecode && refreshLabel.textContent === '终止');
+  fire('refresh', 'click');
+  await tick();
+  if (finishSlowDiskDecode) finishSlowDiskDecode();
+  check('stopping decoding keeps the last complete image',
+    document.getElementById('disk').width === widthBeforeStop
+    && refreshLabel.textContent === '更新月面'
+    && !document.getElementById('disk-busy').classList.contains('on'));
+  set('preview-px', 1200);
+  fire('refresh', 'click');
+  await tick();
+  check('the disk can be rendered immediately after stopping',
+    document.getElementById('disk').width === 1200);
+  slowDiskWidth = undefined;
 
   console.log('');
   console.log('folding the landform panel away');
@@ -1494,6 +1679,12 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   check('and unfold again',
     document.getElementById('annot-detail').hidden === false &&
     document.getElementById('label-more').getAttribute('aria-expanded') === 'true');
+  check('the landform settings keep their text label in both states',
+    document.getElementById('label-more').textContent === '标注设置');
+  fire('live-plus', 'click');
+  check('live close-up zoom has its own scale',
+    document.getElementById('live-zoom-value').textContent === '125%' && T.views.disk.zoom === 1);
+  fire('live-fit', 'click');
 
   console.log('');
   console.log('hiding the left column');
@@ -1516,8 +1707,12 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   // The tabs are wired by a loop in init(); a throw earlier in init() used to
   // leave them dead, so press them the way a reader does.
   fire('train-tab-telescope', 'click');
-  check('the telescope tab responds to a click',
-    document.getElementById('train-telescope').hidden === false);
+  check('clicking the selected telescope tab enables its parameters',
+    document.getElementById('train-telescope').hidden === false
+    && document.getElementById('manual-train').checked);
+  fire('train-tab-telescope', 'click');
+  check('clicking it again disables its parameters',
+    !document.getElementById('manual-train').checked);
   fire('train-tab-camera', 'click');
   check('and so does the camera tab',
     document.getElementById('train-camera').hidden === false &&
@@ -1615,6 +1810,31 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   await new Promise((resolve) => setTimeout(resolve, 200));
   check('the DEM denoise strength reaches the render',
     fetchCalls.filter((c) => c.url === '/api/disk').pop().body.terrain_denoise === 2);
+  set('terrain-denoise', '3');
+  fire('terrain-denoise', 'change');
+  fire('refresh', 'click');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  check('the normals-only mode reaches the render',
+    fetchCalls.filter((c) => c.url === '/api/disk').pop().body.terrain_denoise === 3);
+  const eclipsePhoto = document.getElementById('eclipse-photo-hdr');
+  const photoStrength = document.getElementById('eclipse-photo-strength');
+  check('the eclipse photographic profile is off by default',
+    !eclipsePhoto.checked && photoStrength.disabled && photoStrength.value === '100');
+  T.applySettings({ 'eclipse-photo-hdr': true, 'eclipse-photo-strength': '42' });
+  check('loading a profile enables the slider and updates its percentage',
+    !photoStrength.disabled
+    && document.getElementById('eclipse-photo-strength-out').textContent === '42%');
+  fire('refresh', 'click');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const photoDisk = diskRequests().at(-1).body;
+  const photoAnimation = T.animationRequest();
+  check('the eclipse profile and strength travel with stills and animations',
+    photoDisk.eclipse_photo_hdr === true && photoDisk.eclipse_photo_strength === 0.42
+    && photoAnimation.eclipse_photo_hdr === true && photoAnimation.eclipse_photo_strength === 0.42);
+  T.applySettings({ 'eclipse-photo-hdr': true });
+  check('a profile saved before the strength slider uses the default strength',
+    photoStrength.value === '100');
+  T.applySettings({ 'eclipse-photo-hdr': false, 'eclipse-photo-strength': '100' });
   set('terrain-denoise', '0');
   fire('terrain-denoise', 'change');
   fire('refresh', 'click');
@@ -1642,8 +1862,9 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
      the Earth in the Moon's sky -- which is the *source* of the earthshine and
      a different body's magnitude entirely. */
   const readout = document.getElementById('disk-info-earthshine').textContent;
-  check('the full disk foot quotes the ephemeris the frame was drawn with',
-    /地照亮度 -0\.58 mag/.test(readout) && !/反照率/.test(readout), readout);
+  check('the full disk footer converts the gain to magnitudes',
+    /地照亮度 -2\.09 mag \(增益 4\)/.test(readout)
+    && document.getElementById('mi-earth').textContent === '-0.58 mag', readout);
   check('and 地照亮度 is the Moon\'s night side, not the Earth',
     !/地球/.test(readout) && !/月面所见/.test(readout),
     readout + ' / ' + document.getElementById('disk-info-earthshine').title);
@@ -1707,44 +1928,203 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   }
 
   console.log('');
+  console.log('generating a full disk asks before the expensive render');
+  {
+    const modal = document.getElementById('disk-generate-modal');
+    const button = document.getElementById('disk-generate-full');
+    check('the button and modal exist',
+      !!modal && !!button);
+    fire('disk-generate-full', 'click');
+    check('the button opens a cost confirmation',
+      modal.hidden === false
+      && /px/.test(document.getElementById('disk-generate-copy').textContent),
+      document.getElementById('disk-generate-copy').textContent);
+    fire('disk-generate-cancel', 'click');
+    check('cancel closes it without rendering', modal.hidden === true);
+    const oldScale = document.getElementById('out-kmpx').value;
+    const oldMode = document.getElementById('out-kmpx-preset').value;
+    set('out-kmpx-preset', 'custom');
+    set('out-kmpx', '0.1');
+    const fineWidth = T.diskGenerateWidth();
+    document.getElementById('out-kmpx').value = '0.2';
+    const coarseWidth = T.diskGenerateWidth();
+    check('the generation width follows the physical resolution, not a cap',
+      fineWidth > coarseWidth && fineWidth > 10000,
+      `${fineWidth} / ${coarseWidth}`);
+    set('out-kmpx', oldScale);
+    set('out-kmpx-preset', oldMode);
+  }
+
+  console.log('');
+  console.log('the full disk mirror');
+  fire('disk-mirror-h', 'click');
+  check('水平镜像 flips the full-disk preview and stays mutually exclusive',
+    T.state.diskMirror === 'horizontal'
+    && document.getElementById('disk-mirror-h').getAttribute('aria-pressed') === 'true'
+    && document.getElementById('disk-mirror-v').getAttribute('aria-pressed') === 'false');
+  fire('disk-mirror-v', 'click');
+  check('垂直镜像 replaces the horizontal flip',
+    T.state.diskMirror === 'vertical'
+    && document.getElementById('disk-mirror-h').getAttribute('aria-pressed') === 'false');
+  fire('disk-mirror-v', 'click');
+  check('a second press returns the full disk to normal',
+    T.state.diskMirror === 'none');
+
+  console.log('');
   console.log('the full disk save');
-  set('disk-px', 4096);
-  set('disk-annotated', false);
+  set('disk-px', 480);
+  fire('disk-px', 'change');
   T.state.labelsOn = false;
-  const before = fetchCalls.filter((c) => c.url === '/api/disk').length;
+  const before = diskRequests().length;
   await T.saveDisk();
-  await tick();
-  const diskCalls = fetchCalls.filter((c) => c.url === '/api/disk');
-  check('saving the disk renders it at its own resolution',
-    diskCalls.length === before + 1 &&
-    diskCalls[diskCalls.length - 1].body.preview.width === 4096,
-    JSON.stringify(diskCalls[diskCalls.length - 1].body.preview));
-  check('and the export carries the light, not just the size',
-    diskCalls[diskCalls.length - 1].body.earthshine &&
-    diskCalls[diskCalls.length - 1].body.earthshine.earthshine_tint === undefined &&
-    diskCalls[diskCalls.length - 1].body.earthshine.tint === '1.2,1.0,0.7' &&
-    diskCalls[diskCalls.length - 1].body.photometric_model === 'lunar_lambert',
-    JSON.stringify(diskCalls[diskCalls.length - 1].body.earthshine));
+  const saves = () => fetchCalls.filter(c => c.url === '/api/disk/export');
+  const exportRequest = saves().at(-1);
+  check('the smaller disk is saved from the displayed bitmap without a render',
+    diskRequests().length === before && exportRequest.body.base === T.state.downloads.disk
+    && exportRequest.body.large_export.width === 480);
+  set('disk-preset', 'native');
+  fire('disk-preset', 'change');
+  document.getElementById('disk-angular-scale').setAttribute('aria-pressed', 'true');
   await T.saveDisk();
-  check('and renders it once, not once per press',
-    fetchCalls.filter((c) => c.url === '/api/disk').length === before + 1,
-    fetchCalls.filter((c) => c.url === '/api/disk').length);
-  // The earthshine checkbox is a different render, not a relabelled file: the
-  // cache key has to include it or the second press hands back the first.
+  check('current resolution preserves the file dimensions and carries the apparent-diameter scale',
+    diskRequests().length === before && saves().at(-1).body.large_export.width === T.state.diskWidth
+    && Math.abs(saves().at(-1).body.large_export.angular_scale - 0.5135 * 60 / 34) < 1e-10);
+  document.getElementById('disk-angular-scale').setAttribute('aria-pressed', 'false');
   set('disk-earthshine', false);
   fire('disk-earthshine', 'change');
-  check('unticking earthshine says what the next save will write',
-    /阳光/.test(document.getElementById('status').textContent),
-    document.getElementById('status').textContent);
-  await T.saveDisk();
   await tick();
-  const componentCalls = fetchCalls.filter((c) => c.url === '/api/disk');
-  check('saving without earthshine re-renders and asks for the sunlit component',
-    componentCalls.length === before + 2 &&
-    componentCalls[componentCalls.length - 1].body.component === 'sunlit',
-    `${componentCalls.length - before} calls, ` +
-    JSON.stringify(componentCalls[componentCalls.length - 1].body.component));
+  check('unticking earthshine refreshes the disk without that light source',
+    diskRequests().at(-1).body.earthshine.on === false);
+  await T.saveDisk();
+  check('the new preview is the source of the next export',
+    diskRequests().length === before + 1 && saves().at(-1).body.base === T.state.downloads.disk);
   set('disk-earthshine', true);
+
+  T.syncDiskPreviewModes({native_px: 4633, hi: {'6000': 0.5}});
+  for (const [width, expectedMode] of [[4000, 'pyramid'], [6000, 'hi_custom'], [8000, 'hi_custom']]) {
+    set('disk-preset', String(width));
+    fire('disk-preset', 'change');
+    const oldWidth = T.state.diskWidth;
+    await T.saveDisk();
+    const request = diskRequests().at(-1).body;
+    check(`the ${width} px save uses the appropriate render and preserves the on-screen frame`,
+      request.preview.width === width && request.preview.mode === expectedMode
+      && request.large_export.width === width && request.large_export.download_only
+      && T.state.diskWidth === oldWidth);
+  }
+  set('disk-preset', 'native');
+  fire('disk-preset', 'change');
+  T.syncDiskPreviewModes({native_px: 2310, hi: {'3000': 1, '4000': 0.5}});
+
+  {
+    const previous = T.state.diskRenderRequest;
+    const previousWhen = document.getElementById('when').value;
+    const previousAuto = document.getElementById('auto-refresh').checked;
+    const beforeGrade = diskRequests().length;
+    T.state.geometry.eclipse = {magnitude: 0.8};
+    set('auto-refresh', false);
+    set('when', '2025-03-14T07:00:00');
+    set('eclipse-photo-hdr', true);
+    fire('eclipse-photo-hdr', 'change');
+    set('eclipse-photo-strength', '60');
+    fire('eclipse-photo-strength', 'input');
+    fire('eclipse-photo-strength', 'change');
+    await T.saveDisk();
+    const rebuilt = diskRequests().at(-1).body;
+    check('saving after a manual eclipse grade change uses the displayed instant and resolution',
+      diskRequests().length === beforeGrade + 1
+      && rebuilt.eclipse_photo_hdr === true && rebuilt.eclipse_photo_strength === 0.6
+      && JSON.stringify(rebuilt.when) === JSON.stringify(previous.when)
+      && JSON.stringify(rebuilt.preview) === JSON.stringify(previous.preview)
+      && saves().at(-1).body.base === T.state.downloads.disk);
+    set('when', previousWhen);
+    set('auto-refresh', previousAuto);
+    T.applySettings({ 'eclipse-photo-hdr': false, 'eclipse-photo-strength': '100' });
+  }
+
+  {
+    const background = document.getElementById('disk-background');
+    const oldFormat = document.getElementById('disk-format').value;
+    const cached = T.state.diskRenderRequest;
+    check('the opaque background is the default', background.checked);
+    set('disk-format', 'png');
+    fire('disk-format', 'change');
+    check('the background can be changed for PNG', !background.disabled);
+    set('disk-background', false);
+    await T.saveDisk();
+    const transparent = diskRequests().at(-1).body;
+    check('transparent PNG requests real limb coverage at the displayed sampling',
+      transparent.large_export.format === 'png' && transparent.large_export.background === false
+      && JSON.stringify(transparent.when) === JSON.stringify(cached.when)
+      && JSON.stringify(transparent.preview) === JSON.stringify(cached.preview));
+    set('disk-format', 'tif');
+    fire('disk-format', 'change');
+    await T.saveDisk();
+    check('TIFF keeps the opaque background even when the PNG option was unchecked',
+      background.disabled && saves().at(-1).body.large_export.background === true);
+    set('disk-background', true);
+    set('disk-format', oldFormat);
+    fire('disk-format', 'change');
+  }
+
+  const oldPhysicalMode = document.getElementById('out-kmpx-preset').value;
+  const oldPhysicalScale = document.getElementById('out-kmpx').value;
+  set('out-kmpx-preset', '5');
+  fire('out-kmpx-preset', 'change');
+  const beforeFullDisk = diskRequests().length;
+  const previousCanvas = document.getElementById('disk').width;
+  fire('disk-generate-full', 'click');
+  check('the high-resolution whole disk waits for confirmation',
+    !document.getElementById('disk-generate-modal').hidden && diskRequests().length === beforeFullDisk);
+  fire('disk-generate-cancel', 'click');
+  check('cancel leaves the preview and render queue untouched',
+    document.getElementById('disk-generate-modal').hidden
+    && document.getElementById('disk').width === previousCanvas
+    && diskRequests().length === beforeFullDisk);
+  fire('disk-generate-full', 'click');
+  const confirmedWidth = Number(document.getElementById('disk-generate-copy').textContent.match(/\d+/)[0]);
+  fire('disk-generate-confirm', 'click');
+  await tick();
+  const fullDiskRequest = diskRequests().at(-1).body;
+  check('confirmed physical resolution renders once and replaces the preview',
+    diskRequests().length === beforeFullDisk + 1 && confirmedWidth > 64
+    && fullDiskRequest.uncapped === true && fullDiskRequest.preview.width === confirmedWidth
+    && document.getElementById('disk').width === confirmedWidth
+    && created.some(element => element.download === `moon-disk-${confirmedWidth}.jpg`));
+  {
+    const image = T.state.diskImage;
+    const downloads = created.filter(element => element.download).length;
+    const cancels = fetchCalls.filter(call => call.url === '/api/cancel').length;
+    holdDiskFetch = true;
+    fire('disk-generate-full', 'click');
+    fire('disk-generate-confirm', 'click');
+    await tick();
+    check('the disk button also stops a confirmed high-resolution render',
+      refreshLabel.textContent === '终止' && T.state.diskGenerateBusy);
+    fire('refresh', 'click');
+    releaseHeldDisk?.();
+    await tick();
+    check('a stopped high-resolution request clears its progress without a download',
+      refreshLabel.textContent === '更新月面' && !T.state.diskGenerateBusy
+      && T.state.diskImage === image && created.filter(element => element.download).length === downloads
+      && !document.getElementById('render-progress').classList.contains('on')
+      && fetchCalls.filter(call => call.url === '/api/cancel').length === cancels);
+  }
+  set('out-kmpx-preset', '0.25');
+  fire('out-kmpx-preset', 'change');
+  fire('disk-generate-full', 'click');
+  const largeDiskWidth = Number(document.getElementById('disk-generate-copy').textContent.match(/\d+/)[0]);
+  fire('disk-generate-confirm', 'click');
+  await tick();
+  check('a whole disk over 10000 pixels downloads without replacing the preview',
+    largeDiskWidth > 10000 && diskRequests().at(-1).body.preview.width === largeDiskWidth
+    && diskRequests().at(-1).body.large_export.download_only === true
+    && T.state.diskWidth === confirmedWidth
+    && created.some(element => element.download === `moon-disk-${largeDiskWidth}.jpg`));
+  set('out-kmpx-preset', oldPhysicalMode);
+  set('out-kmpx', oldPhysicalScale);
+  fire('refresh', 'click');
+  await tick();
 
   console.log('');
   console.log('the bright-face centring');
@@ -1904,6 +2284,12 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     check('a landing site is a crosshair',
       cross.kind === 'cross' && cross.radius > dot.radius && cross.width > 0,
       JSON.stringify(cross));
+    for (const name of ['mons', 'dorsum']) {
+      const symbol = (drawn) => shape(`return markerShape({class: '${name}',
+        outline_path: [[0, 0], [8, 8]]}, 22, ${drawn}).kind;`);
+      check(name + ' uses a triangle only when its outline is absent',
+        symbol(false) === 'triangle' && symbol(true) === 'none');
+    }
     const rimmed = shape("return markerShape({x: 0, y: 0, class: 'crater', labelled: true, "
       + "outline: [[0, 0], [10, 0], [10, 10]]}, 22);");
     check('a feature with its rim drawn gets no dot',
@@ -2017,11 +2403,12 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
 
   console.log('');
   console.log('the 3D model export');
-  fire('proc-image-tab-model', 'click');
-  check('the 3D pane opens in the imaging/post-processing strip',
+  fire('proc-tab-model', 'click');
+  check('the 3D pane opens in the forecasts/animation strip alongside imaging',
     document.getElementById('proc-model').hidden === false &&
-    document.getElementById('proc-imaging').hidden === true &&
-    document.getElementById('proc-post').hidden === true);
+    document.getElementById('proc-events').hidden === true &&
+    document.getElementById('proc-animation').hidden === true &&
+    document.getElementById('proc-imaging').hidden === false);
   check('a selected box enables the export',
     document.getElementById('mesh-export').disabled === false);
   set('mesh-size-mm', 1000);
@@ -2152,6 +2539,82 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     /\.blend$/.test(document.getElementById('mesh-download').download),
     document.getElementById('mesh-status').textContent + ' / ' +
     document.getElementById('mesh-download').download);
+  {
+    const photo = {name: 'moon.TIF', type: '', size: 4, data: 'data:;base64,bW9vbg=='};
+    const otherPhoto = {name: 'another.jpg', type: 'image/jpeg', size: 7};
+    const project = {
+      format: 'MoonLabeler', version: 2, image_path: 'D:\\album\\Moon.tif',
+      geometry: {utc: '2026-04-02T12:30:00Z'}, matrix: [[1, 0, 0], [0, 1, 0]],
+    };
+    const configuration = {name: 'calibration.moonlabel', type: '', size: 120,
+      text: async () => JSON.stringify(project)};
+    const picker = document.getElementById('mesh-photo-files');
+    picker.files = [otherPhoto, configuration, photo];
+    fire('mesh-photo-files', 'change');
+    await tick();
+    check('the photo section identifies the imported pair and calibration time',
+      !document.getElementById('mesh-photo-glb').disabled &&
+      document.getElementById('mesh-photo-info').textContent
+        === 'moon.TIF · calibration.moonlabel · 2026-04-02T12:30:00Z');
+    const originalSelection = T.state.selection;
+    T.state.selection = null;
+    const presets = (id) => [...document.getElementById(id).options].map(
+      ({value, textContent, disabled}) => [value, textContent, Boolean(disabled)]);
+    check('photo resolution uses the simulation presets, including labels and units',
+      JSON.stringify(presets('mesh-photo-kmpx-preset')) === JSON.stringify(presets('out-kmpx-preset')) &&
+      document.getElementById('mesh-photo-km').hidden);
+    set('mesh-photo-kmpx-preset', '0.25');
+    fire('mesh-photo-glb', 'click');
+    await tick();
+    const photoGlb = fetchCalls.filter(call => call.url === '/api/mesh/file').at(-1).body;
+    check('photo GLB uses its resolution and calibration without a page selection',
+      photoGlb.mesh.source === 'photo' && photoGlb.mesh.km_per_sample === 0.25 &&
+      !photoGlb.selection && !photoGlb.when &&
+      photoGlb.photo_texture?.project.image_path === project.image_path &&
+      photoGlb.photo_texture.image === photo.data);
+    fire('mesh-photo-blend', 'click');
+    await tick();
+    const photoBlend = fetchCalls.filter(call => call.url === '/api/mesh/blender').at(-1).body;
+    check('photo Blender export uses the same independent request',
+      JSON.stringify(photoGlb) === JSON.stringify(photoBlend));
+    set('mesh-photo-kmpx-preset', 'custom');
+    fire('mesh-photo-kmpx-preset', 'change');
+    set('mesh-photo-km', '0.375');
+    fire('mesh-photo-glb', 'click');
+    await tick();
+    check('the custom km/px value becomes the requested mesh spacing',
+      !document.getElementById('mesh-photo-km').hidden &&
+      fetchCalls.filter(call => call.url === '/api/mesh/file').at(-1).body.mesh.km_per_sample === 0.375);
+    set('mesh-photo-kmpx-preset', 'disk');
+    fire('mesh-photo-kmpx-preset', 'change');
+    fire('mesh-photo-glb', 'click');
+    await tick();
+    check('the synchronized photo preset uses the actual whole-disk scale',
+      document.getElementById('mesh-photo-km').hidden &&
+      fetchCalls.filter(call => call.url === '/api/mesh/file').at(-1).body.mesh.km_per_sample
+        === evalIn(sandbox, 'diskKmPerPixel()'));
+    T.state.selection = originalSelection;
+
+    picker.files = [otherPhoto, photo, {...configuration, text: async () =>
+      JSON.stringify({...project, image_path: 'missing.png'})}];
+    fire('mesh-photo-files', 'change');
+    await tick();
+    check('an ambiguous replacement reports the problem and keeps the paired texture',
+      !document.getElementById('mesh-photo-error').hidden &&
+      document.getElementById('mesh-photo-info').textContent.startsWith('moon.TIF · calibration.moonlabel'));
+    picker.files = [otherPhoto, {...configuration, name: 'moon.json',
+      text: async () => JSON.stringify({...project, image_path: 'renamed.png'})}, photo];
+    fire('mesh-photo-files', 'change');
+    await tick();
+    check('the configuration stem identifies a renamed original',
+      document.getElementById('mesh-photo-info').textContent.startsWith('moon.TIF · moon.json') &&
+      document.getElementById('mesh-photo-error').hidden);
+    fire('mesh-export-glb', 'click');
+    await tick();
+    const selectedGlb = fetchCalls.filter(call => call.url === '/api/mesh/file').at(-1).body;
+    check('selection exports keep their own request after importing photos',
+      !!selectedGlb.selection && !selectedGlb.photo_texture);
+  }
   console.log('');
   console.log('the 3D reset and the ellipse orientation');
   {
@@ -2251,10 +2714,11 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     document.getElementById('mesh-export').hidden === false &&
     /模型/.test(document.getElementById('mesh-plan').textContent),
     document.getElementById('mesh-plan').textContent);
-  fire('proc-image-tab-imaging', 'click');
-  check('the 3D page closes again',
+  fire('proc-tab-events', 'click');
+  check('the 3D page closes when returning to forecasts',
     document.getElementById('proc-model').hidden === true &&
-    document.getElementById('proc-imaging').hidden === false);
+    document.getElementById('proc-events').hidden === false);
+  await tick();
 
   console.log('');
   console.log('generating a close-up refreshes its labels');
@@ -2277,6 +2741,29 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     T.state.selection = savedSelection;
     document.getElementById('out-kmpx').value = savedKmPx;
   }
+  /* 物理分辨率 is a render input: when 自动刷新 is off it must wait for
+     更新模拟, and only the checked state may start the debounce. */
+  {
+    const savedAuto = document.getElementById('auto-refresh').checked;
+    if (!T.state.rawImage) T.state.rawImage = { width: 400, height: 400 };
+    T.state.renderId = T.state.renderId || '7';
+    document.getElementById('auto-refresh').checked = false;
+    const before = fetchCalls.filter((c) => c.url === '/api/region').length;
+    set('out-kmpx', '0.2');
+    fire('out-kmpx', 'change');
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    check('changing 物理分辨率 does not render while 自动刷新 is off',
+      fetchCalls.filter((c) => c.url === '/api/region').length === before,
+      String(fetchCalls.filter((c) => c.url === '/api/region').length));
+    document.getElementById('auto-refresh').checked = true;
+    set('out-kmpx', '0.25');
+    fire('out-kmpx', 'change');
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    check('checking 自动刷新 makes the same change render',
+      fetchCalls.filter((c) => c.url === '/api/region').length > before);
+    document.getElementById('auto-refresh').checked = savedAuto;
+  }
+
   /* The first press has to render at the 物理分辨率 the reader chose.  It used
      to render an aiming preview of the box (a few hundred pixels) and only the
      second press, 更新模拟, honoured the setting -- which read as "the highest
@@ -2463,6 +2950,10 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     T.setZoom('disk', 1.0);
     await new Promise((resolve) => setTimeout(resolve, 320));
   }
+  set('label-density', 0);
+  fire('label-density', 'input');
+  check('zero requests no automatic labels in either still view',
+    ['disk', 'region'].every((view) => evalIn(sandbox, `labelRequestBase('${view}').labels`) === 0));
   /* 100% is a detent: one drag stops there, a second deliberate drag passes. */
   set('label-density', 1.2);
   fire('label-density', 'input');
@@ -2492,17 +2983,20 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   check('the forecasting pane is the one on screen',
     document.getElementById('proc-events').hidden === false &&
     document.getElementById('proc-animation').hidden === true);
-  /* The eleven calendar-level kinds are pills; the twenty transient
-     Clair-Obscur effects are one menu under them. */
   check('the kind switches are single-choice pills',
-    kindChips().length === 11 && T.state.eventKind === 'full_moon',
+    kindChips().length === 13 && T.state.eventKind === 'full_moon',
     String(kindChips().length));
   check('最高/最低月 and the calendar-level kinds have their own pills',
     kindChips().some((chip) => chip.id === 'event-chip-annual_extremes')
     && kindChips().some((chip) => chip.id === 'event-chip-libration_target')
+    && kindChips().some((chip) => chip.id === 'event-chip-cheshire_moon')
     && kindChips().some((chip) => chip.id === 'event-chip-planet_conjunction')
     && kindChips().some((chip) => chip.id === 'event-chip-planet_occultation')
+    && kindChips().some((chip) => chip.id === 'event-chip-cheshire_moon')
     && !kindChips().some((chip) => chip.id === 'event-chip-platos_hook'));
+  check('Cheshire is labelled short, with the old name on hover',
+    kindChips().find((chip) => chip.id === 'event-chip-cheshire_moon')
+      .title === 'Cheshire Moon（Wet Moon）');
   {
     const ids = kindChips().map((chip) => chip.id);
     const eclipse = ids.indexOf('event-chip-lunar_eclipse');
@@ -2517,27 +3011,72 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
       .filter((option) => option.value)
       .map((option) => option.value);
     check('the transient effects are one Clair-Obscur menu under the pills',
-      !!select && order.length === 19
-      && order.slice(0, 5).join(',') ===
-        'xvl,alexanders_beaded_rim,aries_hoofprint,barrow_ray,cassini_moon_maiden'
-      && !order.includes('libration_target') && !order.includes('crescent'),
+      order.join(',') === CLAIR_EVENTS.map(event => event.kind).join(',')
+      && select.options[2].textContent === '358°·Lunar X/V'
+      && select.options[3].title === "Plato's Hook",
       order.join(','));
     check('and the menu starts on its placeholder below the label',
       select.value === '' && select.options[0].textContent === '—'
       && /Clair-Obscur Effects/.test(html));
-    set('event-clair', 'platos_hook');
+    set('event-clair', 'clair:platos_hook');
     fire('event-clair', 'change');
     check('picking an effect selects it like a pill',
-      T.state.eventKind === 'platos_hook' && select.value === 'platos_hook',
+      T.state.eventKind === 'clair:platos_hook' && select.value === 'clair:platos_hook'
+      && fetchCalls.filter(call => call.url === '/api/events').at(-1).body.kind === 'clair:platos_hook',
       `${T.state.eventKind} / ${select.value}`);
     fire('event-kind-full_moon', 'change');
     check('picking a pill clears the effect menu',
       T.state.eventKind === 'full_moon' && select.value === '');
+    delayedEventKind = 'planet_conjunction';
+    fire('event-kind-planet_conjunction', 'change');
+    fire('event-kind-planet_occultation', 'change');
+    await tick();
+    if (finishDelayedEvent) finishDelayedEvent();
+    await tick();
+    check('a late conjunction response cannot replace the current occultation forecast',
+      !!finishDelayedEvent && T.state.eventKind === 'planet_occultation'
+      && T.state.eventTable[0]?.kind === 'planet_occultation');
+    delayedEventKind = undefined;
+    fire('event-kind-full_moon', 'change');
   }
   check('the event window carries a move grip and eight resize edges',
     !!document.getElementById('event-window-headbar')
-    && (html.match(/data-event-resize=/g) || []).length === 8,
-    String((html.match(/data-event-resize=/g) || []).length));
+    && (html.split('id="event-window"')[1].split('id="event-window-headbar"')[0]
+      .match(/data-event-resize=/g) || []).length === 8);
+  {
+    fire('event-kind-today', 'change');
+    await tick();
+    const request = fetchCalls.filter((call) => call.url === '/api/events').at(-1);
+    check('today recommends named events without using the range fields',
+      request.body.kind === 'today' && !('start' in request.body)
+      && document.getElementById('events-start').disabled
+      && document.getElementById('event-count').textContent.includes('2026-05-25')
+      && T.state.eventTable[0]?.label === 'Cheshire Moon');
+    const targets = document.getElementById('event-list').children;
+    check('today shows only the recommended events in both lists',
+      targets.length === 1 && targets[0].children[1].textContent === 'Cheshire Moon'
+      && document.getElementById('event-window-rows').children.length === 1
+      && T.state.eventTable.length === 1);
+    fire('event-kind-full_moon', 'change');
+    await tick();
+    fire('clair-editor-open', 'click');
+    await tick();
+    check('Clair-Obscur opens its own editable table',
+      !document.getElementById('clair-editor-backdrop').hidden
+      && document.getElementById('clair-editor-rows').children.length === 1
+      && document.getElementById('clair-editor-save').disabled);
+    fire('clair-editor-add', 'click');
+    check('a custom event is added at the bottom and enables saving',
+      document.getElementById('clair-editor-rows').children.length === 2
+      && !document.getElementById('clair-editor-save').disabled);
+    fire('clair-editor-save', 'click');
+    await tick();
+    const save = fetchCalls.filter((call) => call.url === '/api/clair-obscur/editor').at(-1);
+    check('saving sends the catalogue revision and preserves the native event identity',
+      save.body.action === 'save' && save.body.revision === 'test-catalogue'
+      && save.body.rows[0].original === 'lunar_x_v' && save.body.rows[1].original === '');
+    fire('clair-editor-close', 'click');
+  }
   check('the old separate min/high/low moons are gone from the pills',
     !kindChips().some((chip) => /event-chip-(micromoon|highest_moon|lowest_moon)/.test(chip.id)));
   check('最高/最低月 has its own table columns',
@@ -2555,6 +3094,9 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
         'solarIncidence', 8) === '71.2°');
   }
   {
+    check('built-in and editable Clair-Obscur forecasts share the window columns',
+      ['clair:lunar_l', 'clair:my_effect', 'barrow_ray'].every((kind) =>
+        ['best', 'start', 'end', 'duration'].every((col) => T.eventColumnsFor(kind).includes(col))));
     const columns = T.eventColumnsFor('cheshire_moon');
     check('Cheshire has separate rise, illumination and equator columns',
       columns.join(',') === 'date,time,label,rise,illumination,ecliptic,equator,daylight',
@@ -2578,7 +3120,7 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     const call = fetchCalls.filter((c) => c.url === '/api/crescents').pop();
     check('极低照明度 asks the crescent endpoint',
       fetchCalls.filter((c) => c.url === '/api/crescents').length === callsBefore + 1 &&
-      !!call && !!call.body.start && !!call.body.end && call.body.limit === 15,
+      !!call && !!call.body.start && !!call.body.end && call.body.limit === 50,
       call ? JSON.stringify({ start: call.body.start, limit: call.body.limit }) : 'no call');
     // The harness has no container-selector engine: the rows are the list's own
     // children, in the order the page appended them (date/night, thinness,
@@ -2916,7 +3458,7 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     T.state.eventTable = [T.eventRowFromForecast({
       kind: 'full_moon', label: '满月',
       when_utc: '2026-05-01T12:00:00+00:00', altitude_deg: 40.2,
-      detail: '视直径 33′ 00.0″', observable: true,
+      detail: '', observable: true,
       metrics: { age_days: 14.2, lunar: '八月十五', phase_angle_deg: 5.0,
                  illumination_percent: 99.8, diameter_arcmin: 33.0,
                  altitude_deg: 40.2, azimuth_deg: 180.0,
@@ -2927,11 +3469,11 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     T.renderEventWindowRows();
     const phaseHead = document.getElementById('event-window-head');
     const phaseLabels = [...phaseHead.children].map((cell) => cell.textContent);
-    check('a phase row gets the phase column set plus 天光状态 and the note column',
-      phaseHead.children.length === 15 &&
+    check('a phase row with no extra information omits the note column',
+      phaseHead.children.length === 14 &&
       phaseLabels.includes('月龄') && phaseLabels.includes('农历') &&
       phaseLabels.includes('亮度') && phaseLabels.includes('月面亮度') &&
-      phaseLabels.includes('天光状态') && phaseLabels.includes('备注') &&
+      phaseLabels.includes('天光状态') && !phaseLabels.includes('备注') &&
       !phaseLabels.includes('地照亮度') && !phaseLabels.includes('最佳时刻'),
       phaseLabels.join(' / '));
     const phaseCells = [...body.children[0].children].map((cell) => cell.textContent);
@@ -2940,8 +3482,7 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
       phaseCells[7] === '33.00′' && phaseCells[8] === '+40.2°' &&
       phaseCells[10] === '384,400 km' && phaseCells[11] === '-12.70 mag' &&
       phaseCells[12] === '3.40 mag/″²' &&
-      phaseCells[13] === '白昼' &&
-      phaseCells[14] === '视直径 33′ 00.0″',
+      phaseCells[13] === '白昼' && phaseCells.length === 14,
       phaseCells.join(' | '));
     T.state.eventTable = eventTable;
     T.renderEventWindowRows();
@@ -3025,11 +3566,9 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(document.getElementById('anim-start').value) &&
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(document.getElementById('anim-end').value),
     document.getElementById('anim-start').value);
-  check('its resolution menu is the full disk own table of steps',
-    document.getElementById('anim-preset').options.length ===
-    document.getElementById('disk-preset').options.length,
-    `${document.getElementById('anim-preset').options.length} vs ` +
-    `${document.getElementById('disk-preset').options.length}`);
+  check('animation retains its existing resolution ladder',
+    document.getElementById('anim-preset').options.map(o => o.value).join(',')
+    === document.getElementById('out-preset').options.map(o => o.value).join(','));
   check('时间步长 always shows every common step, with a custom field',
     /id="anim-step"[^>]*>/.test(html) &&
     ['1', '5', '10', '15', '30', '60']
@@ -3040,6 +3579,24 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   check('the plan line gives the clip duration from frames and fps',
     /共 \d+ 帧，[\d.]+ s/.test(document.getElementById('anim-span').textContent),
     document.getElementById('anim-span').textContent);
+  {
+    set('anim-origin', 'geocentric');
+    set('anim-apparent-size', true);
+    set('anim-save-frames', true);
+    fire('anim-save-frames', 'change');
+    set('anim-frames-annotated', true);
+    const request = T.animationRequest();
+    check('animation can independently export native frames with annotations and timestamps',
+      request.observer_origin === 'geocentric' && request.apparent_size === true
+      && request.save_frames.annotations.on && request.save_frames.timestamp
+      && !request.annotations.on && request.timestamp === null
+      && !document.getElementById('anim-frames-annotated').disabled);
+    set('anim-origin', 'topocentric');
+    set('anim-apparent-size', false);
+    set('anim-save-frames', false);
+    set('anim-frames-annotated', false);
+    fire('anim-save-frames', 'change');
+  }
   {
     /* 地貌 in the animation pane: the request has to carry the projection
        knobs, and HDR has to give way because a name is an sRGB mark. */
@@ -3153,26 +3710,25 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   check('with its range beside it once it is on',
     document.getElementById('disk-hdr-stops-label').hidden === false);
   {
-    T.state.diskExport = null;
-    set('disk-px', 64);
-    await T.saveDisk();
+    fire('refresh', 'click');
     await tick();
-    const request = fetchCalls.filter((c) => c.url === '/api/disk').pop();
-    check('the disk render is asked for the gain map',
-      !!request.body.hdr && request.body.hdr.on === true &&
-      request.body.hdr.stops === 3, JSON.stringify(request.body.hdr));
-    const encode = fetchCalls.filter((c) => c.url === '/api/hdr/jpeg').pop();
-    check('and the composed base and the gain map go to the encoder',
-      !!encode && /^data:image\/png/.test(encode.body.base) &&
-      /^data:image\/png/.test(encode.body.gain) &&
-      !!encode.body.metadata && Array.isArray(encode.body.shift),
-      JSON.stringify(encode && Object.keys(encode.body)));
+    const request = diskRequests().at(-1);
+    check('the preview carries the selected HDR gain map',
+      request.body.hdr?.on === true && request.body.hdr.stops === 3,
+      JSON.stringify(request.body.hdr));
+    const before = diskRequests().length;
+    await T.saveDisk();
+    const encode = saves().at(-1);
+    check('the existing base and gain map go to the disk encoder',
+      diskRequests().length === before && /^data:image\/png/.test(encode.body.base)
+      && /^data:image\/png/.test(encode.body.large_export.hdr.gain)
+      && !!encode.body.large_export.hdr.metadata);
   }
+
   set('disk-hdr', false);
   fire('disk-hdr', 'change');
   set('disk-format', 'png');
   fire('disk-format', 'change');
-  T.state.diskExport = null;
   T.state.diskHdr = null;
 
   /* 目镜: a drawn mask over the processed picture, and only over that one. */
@@ -3570,7 +4126,7 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
         };
         const canvas = document.getElementById('magnify');
         const info = document.getElementById('magnify-info');
-        const ok = T.drawGlobeMagnifier(canvas, info, 240, 200, 1);
+        const ok = T.drawGroundMagnifier(canvas, info, 240, 200, 1);
         const box = T.selectionGroundBox();
         const centreFlat = box && T.patchFitsFlatPreview(
           box.camera, box.x0, box.x1, box.y0, box.y1, false);
@@ -3590,7 +4146,7 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
           && !!mesh && Array.isArray(mesh.selection.ground_box),
           JSON.stringify({ payload, mesh: mesh && mesh.selection }));
         check('the live close-up is a projection-corrected globe patch',
-          ok && info.textContent === '球面选框（投影修正）'
+          ok && /347\.48 km × 347\.48 km.*1 px =/.test(info.textContent)
           && canvas.width > 0 && canvas.height > 0,
           JSON.stringify({ ok, text: info.textContent,
             size: [canvas.width, canvas.height] }));
@@ -3749,32 +4305,50 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   check('moving the pointer does not change it',
     document.getElementById('magnify-info').textContent === captionBefore,
     document.getElementById('magnify-info').textContent);
-  /* A corrected ellipse whose pixel cache cannot be read must fall back to the
-     ordinary crop, and the ellipse mask must be centred on the window -- not
-     on the source-pixel centre, which filled the whole window black. */
+  // A synthetic gradient lets the live sampler prove that it reads the selected
+  // lon/lat, including the bitmap mirror, and keeps ellipse corners masked.
   {
     const saved = T.state.selection;
     const ellipseBefore = document.getElementById('mesh-ellipse').checked;
     const correctedBefore = document.getElementById('mesh-corrected').checked;
-    set('mesh-ellipse', true);
+    const previousSource = T.state.magnifySource;
+    const previousPixels = T.state.magnifyPixels;
     set('mesh-corrected', true);
-    T.state.selection = { lon: 0, lat: 0, radiusFraction: 0.08,
-                          rotationDeg: 0, aspect: 1 };
-    T.drawMagnifier();
-    const ellipses = magnifyCanvas._ctx.drawn.ellipses;
-    const last = ellipses.length ? ellipses[ellipses.length - 1] : null;
-    check('the fallback ellipse mask is centred and fits inside the window',
-      !!last && Math.abs(last[0] - magnifyCanvas.width / 2) < 1e-6
-        && Math.abs(last[1] - magnifyCanvas.height / 2) < 1e-6
-        && last[2] > 0
-        && 2 * last[2] <= magnifyCanvas.width + 1e-6
-        && 2 * last[3] <= magnifyCanvas.height + 1e-6,
-      JSON.stringify(last) + ' in ' + magnifyCanvas.width + 'x' + magnifyCanvas.height);
-    const live = T.magnifierView(400, 300);
-    check('the live window has the same field of view as the render',
-      Math.abs(live.height / live.width - T.selectionAspect()) < 0.01,
-      `${live.width}x${live.height} vs ${T.selectionAspect()}`);
+    T.state.selection = {lon: 36, lat: 9, radiusFraction: 0.1, rotationDeg: 28, aspect: 0.65};
+    const n = 256;
+    const data = new Uint8ClampedArray(4 * n * n);
+    for (let y = 0; y < n; y += 1) {
+      for (let x = 0; x < n; x += 1) {
+        data.set([x, y, 64, 255], 4 * (y * n + x));
+      }
+    }
+    T.state.magnifySource = T.state.diskImage;
+    T.state.magnifyPixels = {width: n, height: n, data};
+    const sample = () => {
+      T.drawGroundMagnifier(magnifyCanvas, null, 219, 161, 1);
+      return magnifyCanvas._ctx.drawn.images.at(-1).img._ctx.drawn.imageData;
+    };
+    set('mesh-ellipse', true);
+    const ellipse = sample();
+    const index = 4 * (Math.floor(ellipse.height / 2) * ellipse.width + Math.floor(ellipse.width / 2));
+    const expected = T.lonLatToPixel(T.state.selection.lon, T.state.selection.lat);
+    check('the corrected ellipse centre samples the selected lunar coordinates',
+      Math.abs(ellipse.data[index] - expected.x * n / T.diskGeom().cx / 2) < 2
+      && Math.abs(ellipse.data[index + 1] - expected.y * n / T.diskGeom().cy / 2) < 2
+      && ellipse.data[index + 3] === 255 && ellipse.data[3] === 0);
+    T.state.diskMirror = 'horizontal';
+    const mirrored = sample();
+    check('the same corrected footprint samples the mirrored bitmap',
+      Math.abs(ellipse.data[index] + mirrored.data[index] - (n - 1)) < 2);
+    T.state.diskMirror = 'none';
+    set('mesh-ellipse', false);
+    const rect = sample();
+    const inset = 4 * (3 * rect.width + 3);
+    check('the corrected rectangular frame samples its corners',
+      rect.data[inset + 3] === 255);
     T.state.selection = saved;
+    T.state.magnifySource = previousSource;
+    T.state.magnifyPixels = previousPixels;
     set('mesh-ellipse', ellipseBefore);
     set('mesh-corrected', correctedBefore);
   }
@@ -3968,10 +4542,10 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
                           rotationDeg: 0, aspect: 1 };
     set('mesh-ellipse', false);
     T.drawMagnifier();
-    const plain = document.getElementById('magnify')._ctx.drawn.fills.length;
+    const plain = document.getElementById('magnify')._ctx.drawn.ellipses.length;
     set('mesh-ellipse', true);
     T.drawMagnifier();
-    const masked = document.getElementById('magnify')._ctx.drawn.fills.length;
+    const masked = document.getElementById('magnify')._ctx.drawn.ellipses.length;
     check('the live close-up is masked to the ellipse too',
       masked > plain, `${plain} -> ${masked}`);
     set('mesh-ellipse', false);
@@ -4154,9 +4728,18 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   T.setZoom('disk', 0.05);
   check('the full disk can zoom out to 10%',
     T.views.disk.zoom === 0.1, String(T.views.disk.zoom));
+  T.setZoom('disk', 8.95);
+  T.views.disk.body.fire('wheel', {
+    deltaY: -1, clientX: 200, clientY: 200, preventDefault: () => {},
+  });
+  check('the disk wheel zoom reaches the 1000% cap', T.views.disk.zoom === 10);
+  T.setZoom('disk', 15);
+  check('the disk zoom buttons share the 1000% cap', T.views.disk.zoom === 10);
+  T.setZoom('raw', 15);
+  check('the close-up zoom cap stays at 800%', T.views.raw.zoom === 8 && T.views.proc.zoom === 8);
   T.setZoom('disk', 1);
   T.setZoom('raw', 0.05);
-  check('the close-ups still stop at 100%',
+  check('the close-ups still stop at the fit scale',
     T.views.raw.zoom === 1, String(T.views.raw.zoom));
   T.setZoom('raw', 1);
 
@@ -4175,10 +4758,11 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   // and now describes the observation: the lunar-calendar date, and where the
   // Moon is in the reader's own sky.
   check('and with the lunar-calendar date the server computed',
-    /农历 四月初九/.test(document.getElementById('phase-lunar').textContent),
+    document.getElementById('phase-lunar').textContent === '四月初九' &&
+    document.getElementById('mi-lunar').textContent === '四月初九',
     document.getElementById('phase-lunar').textContent);
   check('with the age beside it',
-    /月龄 8\.48/.test(document.getElementById('phase-age').textContent),
+    document.getElementById('phase-age').textContent === '8.48 d',
     document.getElementById('phase-age').textContent);
   check('and with the apparent size in arcminutes alone',
     document.getElementById('phase-diameter').textContent === '29.89′',
@@ -4193,9 +4777,8 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     /89\.4/.test(document.getElementById('phase-elongation').textContent),
     document.getElementById('phase-elongation').textContent);
   check('and with the altitude and azimuth',
-    /57\.1/.test(document.getElementById('phase-horizon').textContent) &&
-    /180\.3/.test(document.getElementById('phase-horizon').textContent),
-    document.getElementById('phase-horizon').textContent);
+    document.getElementById('phase-alt').textContent === '57.08°' &&
+    document.getElementById('phase-az').textContent === '180.30°');
   check('and with the colongitude',
     /45\.2/.test(document.getElementById('phase-colong').textContent),
     document.getElementById('phase-colong').textContent);
@@ -4243,37 +4826,33 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     && !document.getElementById('layout').classList.contains('pane-a-hidden'));
 
   console.log('');
-  console.log('时间微调 nine buttons and 同步设备时间');
+  console.log('观测时间分段调整与此刻');
   {
     /* The nudges fire a change on the instant field, and auto-refresh would
        re-render the disk on each one; the checks below count fetches. */
     set('auto-refresh', false);
     set('when', '2026-05-25T15:30');
-    fire('nudge-fwd-hour', 'click');
+    T.stepObservationTime('h', 1);
     check('+1h moves the instant by an hour',
       document.getElementById('when').value === '2026-05-25T16:30:00',
       document.getElementById('when').value);
-    fire('nudge-back-minute', 'click');
+    T.stepObservationTime('m', -1);
     check('and -1m comes back by a minute',
       document.getElementById('when').value === '2026-05-25T16:29:00',
       document.getElementById('when').value);
-    set('when', '2026-01-31T12:00');
-    // The coarsest step on 观测信息 is a week, not a calendar month: a month
-    // takes the phase back to where it started, and the calendar-month
-    // arithmetic (clamped to the shorter month's end) belongs to the event
-    // range's own row, where both ends move together.
-    fire('nudge-fwd-week', 'click');
-    check('+1w is seven days',
-      document.getElementById('when').value === '2026-02-07T12:00:00',
+    set('when', '2028-01-31T12:00');
+    T.stepObservationTime('M', 1);
+    check('one month from January 31 reaches February 29 in a leap year',
+      document.getElementById('when').value === '2028-02-29T12:00:00',
       document.getElementById('when').value);
-    fire('nudge-back-week', 'click');
-    check('and -1w comes back seven days',
-      document.getElementById('when').value === '2026-01-31T12:00:00',
+    T.stepObservationTime('y', -1);
+    check('one year back clamps February 29 to February 28',
+      document.getElementById('when').value === '2027-02-28T12:00:00',
       document.getElementById('when').value);
-    set('when', '2026-12-31T23:30');
-    fire('nudge-fwd-day', 'click');
-    check('+1d rolls over the year boundary',
-      document.getElementById('when').value === '2027-01-01T23:30:00',
+    set('when', '2026-12-31T23:59:59');
+    T.stepObservationTime('s', 1);
+    check('one second carries across midnight and the year boundary',
+      document.getElementById('when').value === '2027-01-01T00:00:00',
       document.getElementById('when').value);
     fire('sync-now', 'click');
     check('同步设备时间 writes the clock the zone field names',
@@ -4411,10 +4990,10 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
           lon: 0, lat: 0, radiusFraction: 0.12, rotationDeg: 0, aspect: 1.5,
         };
         const request = T.animationRequest();
-        check('当前选框 uses the effective corrected/3D footprint',
+        check('the regional animation still uses the corrected footprint’s sky extent',
           Math.abs(request.region.fov_radius_arcsec
             - T.effectiveSelectionArcsec()) < 1e-6
-          && Math.abs(T.animationAspect() - T.effectiveSelectionAspect()) < 1e-6,
+          && Math.abs(T.animationAspect() - T.effectiveSelectionAspect()) > 1e-3,
           JSON.stringify({ region: request.region,
             effectiveArcsec: T.effectiveSelectionArcsec(),
             aspect: T.animationAspect(),
@@ -4512,6 +5091,25 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     const fine = [...select.options].find((option) => option.value === '0.06');
     check('a row finer than the data is disabled rather than silently rewritten',
       !!fine && fine.disabled === true, JSON.stringify(fine && fine.disabled));
+    const tenth = [...select.options].find((option) => option.value === '0.1');
+    const fifteen = [...select.options].find((option) => option.value === '0.15');
+    const fifth = [...select.options].find((option) => option.value === '0.2');
+    check('0.1/0.15/0.2 are real rows, with 0.1 gated by the floor',
+      !!tenth && tenth.disabled === true
+      && !!fifteen && fifteen.disabled === false
+      && !!fifth && fifth.disabled === false,
+      JSON.stringify({ tenth: tenth && tenth.disabled,
+        fifteen: fifteen && fifteen.disabled,
+        fifth: fifth && fifth.disabled }));
+    T.LIMITS.terrain_km_per_px = 0.0592;
+    T.syncKmPxPresets();
+    const values = [...select.options]
+      .filter((option) => option.value !== 'disk' && option.value !== 'custom')
+      .map((option) => Number(option.value));
+    check('the resolution rows stay numerically sorted when the limit moves',
+      values.every((value, index) => index === 0 || value >= values[index - 1])
+      && values.indexOf(0.0592) < values.indexOf(0.06),
+      values.join(','));
     const savedSources = T.LIMITS.data_sources;
     const savedPatch = T.LIMITS.active_patch;
     T.LIMITS.active_patch = null;
@@ -4645,34 +5243,36 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   }
 
   console.log('');
-  console.log('星历：DE440 / DE441 / 本地 .bsp');
+  console.log('星历：自动读取 kernels 目录');
   {
     await T.loadEphemeris();
     const mode = document.getElementById('ephemeris-mode');
-    const file = document.getElementById('ephemeris-file');
-    check('the menu starts on the loaded DE440 and hides the file picker',
-      mode.value === 'recent' && file.hidden === true
+    check('the menu starts on the loaded DE440',
+      mode.value === 'recent'
       && /DE440/.test(document.getElementById('ephemeris-note').textContent));
-    set('ephemeris-mode', 'custom');
+    check('the same menu offers the local .bsp choices',
+      [...mode.options].some(option => option.value === 'file:de442s.bsp'));
+    set('ephemeris-mode', 'file:de442s.bsp');
     fire('ephemeris-mode', 'change');
-    check('custom reveals the local .bsp choices',
-      file.hidden === false
-      && [...file.options].some((option) => option.value === 'de442s.bsp'));
-    set('ephemeris-file', 'de442s.bsp');
-    fire('ephemeris-apply', 'click');
-    await new Promise((resolve) => setTimeout(resolve, 60));
+    await tick();
     const call = fetchCalls.filter((c) => c.url === '/api/ephemeris'
       && c.body && c.body.mode).pop();
-    check('switching posts the chosen file and reloads',
+    check('switching posts the chosen kernel and reloads',
       !!call && call.body.mode === 'custom' && call.body.file === 'de442s.bsp',
       call && JSON.stringify(call.body));
     check('the note says what is now loaded',
-      /自定义/.test(document.getElementById('ephemeris-note').textContent)
-      && /de442s\.bsp/.test(document.getElementById('ephemeris-note').textContent),
+      /de442s\.bsp/.test(document.getElementById('ephemeris-note').textContent),
       document.getElementById('ephemeris-note').textContent);
+    set('ephemeris-mode', 'long');
+    fire('ephemeris-mode', 'change');
+    await tick();
+    check('a rejected ephemeris keeps the previously loaded choice',
+      mode.value === 'file:de442s.bsp' && !mode.disabled);
     set('ephemeris-mode', 'recent');
     fire('ephemeris-mode', 'change');
-    check('going back to DE440 hides the file picker', file.hidden === true);
+    await tick();
+    check('going back to DE440 updates the active kernel',
+      mode.value === 'recent' && T.state.ephemeris.mode === 'recent');
   }
 
   console.log('');
@@ -5079,6 +5679,7 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
                     'label-colour', 'earthshine-gain', 'diffraction',
                     'earth-geometric-albedo', 'earth-samples', 'region-earthshine',
                     'out-px', 'out-ref', 'out-kmpx', 'out-kmpx-preset', 'surface-texture', 'terrain-denoise',
+                    'shadow-steps', 'eclipse-photo-hdr', 'eclipse-photo-strength',
                     'mark-equator', 'mark-nearside', 'disk-earthshine']) {
     check('settings record ' + id, values[id] !== undefined);
   }
@@ -5428,24 +6029,8 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
         `${document.getElementById('sky-time').value} ` +
         `${document.getElementById('sky-tz').value}`);
 
-      check('the time-step buttons start folded away',
-        document.getElementById('sky-nudge').hidden === true
-        && document.getElementById('sky-nudge-toggle')
-          .getAttribute('aria-expanded') === 'false');
-      {
-        const source = readStatic('index.html');
-        const closeupAt = source.indexOf('id="sky-closeup"');
-        const nudgeAt = source.indexOf('id="sky-nudge-toggle"');
-        const saveAt = source.indexOf('id="sky-save"');
-        check('时间步长 sits after 轨迹特写 and before 保存',
-          closeupAt > 0 && nudgeAt > closeupAt && saveAt > nudgeAt,
-          `${closeupAt} -> ${nudgeAt} -> ${saveAt}`);
-      }
-      fire('sky-nudge-toggle', 'click');
-      check('时间步长 unfolds them',
-        document.getElementById('sky-nudge').hidden === false
-        && document.getElementById('sky-nudge-toggle')
-          .getAttribute('aria-expanded') === 'true');
+      check('the sky time-step buttons are visible when the window opens',
+        document.getElementById('sky-nudge').hidden === false);
 
       const before = fetchCalls.filter((call) => call.url === '/api/sky').length;
       set('sky-time', '21:45');
@@ -5481,19 +6066,13 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     }
     check('the floating window opens', document.getElementById('sky-backdrop').hidden === false);
     check('the close-up is off until the reader asks for it',
-      document.getElementById('sky-closeup').checked === false
-      && document.getElementById('sky-mode').textContent === '地平线视图',
-      `${document.getElementById('sky-closeup').checked} / `
-      + document.getElementById('sky-mode').textContent);
+      document.getElementById('sky-closeup').checked === false);
     check('the view starts locked',
       document.getElementById('sky-lock-view').getAttribute('aria-pressed') === 'true',
       String(document.getElementById('sky-lock-view').getAttribute('aria-pressed'))
       + ' / ' + String(T.state.skyViewLocked));
     set('sky-closeup', true);
     fire('sky-closeup', 'change');
-    check('turning it on gives the close-up chart',
-      document.getElementById('sky-mode').textContent === '轨迹特写',
-      document.getElementById('sky-mode').textContent);
     const view = T.state.skyView;
     const layout = T.state.skyLayout;
     check('the chart keeps the same scale in both axes',
@@ -5582,9 +6161,7 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     set('sky-closeup', false);
     fire('sky-closeup', 'change');
     check('switching the close-up off restores the horizon view',
-      document.getElementById('sky-mode').textContent === '地平线视图'
-      && ctx.drawn.texts.some((text) => text.text === '地平线'),
-      document.getElementById('sky-mode').textContent);
+      ctx.drawn.texts.some((text) => text.text === '地平线'));
 
     // 取主界面时刻: the opposite direction from 同步到主界面.
     set('sky-time', '20:00');
@@ -5783,10 +6360,10 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
       sunCalls[sunCalls.length - 1].body.kind === 'sun8' &&
       sunCalls[sunCalls.length - 1].body.days === 365,
       JSON.stringify(sunCalls[sunCalls.length - 1].body));
-    check('the solar chart is labelled as the Sun',
-      document.getElementById('curve-mode').textContent === '太阳8字');
     ctx.drawn.texts.length = 0;
     T.drawCurve();
+    check('the Sun label is on the chart itself',
+      ctx.drawn.texts.some((text) => text.text === '太阳8字'));
     check('the solar chart carries the sky axes',
       ctx.drawn.texts.some((text) => text.text.includes('方位角')) &&
       ctx.drawn.texts.some((text) => text.text.includes('高度角')));
@@ -6299,6 +6876,53 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     await new Promise((resolve) => setTimeout(resolve, 50));
     check('the experiment window opens from the phase strip',
       document.getElementById('experiment-backdrop').hidden === false);
+    check('生日那天的月亮 sits left of 裸眼3D',
+      html.indexOf('id="experiment-tab-birthday"')
+        < html.indexOf('id="experiment-tab-naked"'));
+    const birthdayCalls = fetchCalls.filter((c) => c.url === '/api/birthday').length;
+    fire('experiment-tab-birthday', 'click');
+    check('the birthday tab opens its own two-preview pane',
+      document.getElementById('experiment-pane-birthday').hidden === false
+      && !!document.getElementById('birthday-left')
+      && !!document.getElementById('birthday-right')
+      && !!document.getElementById('birthday-prev')
+      && !!document.getElementById('birthday-next')
+      && !!document.getElementById('birthday-when')
+      && !!document.getElementById('birthday-lat')
+      && !!document.getElementById('birthday-lon')
+      && !!document.getElementById('birthday-error')
+      && !!document.getElementById('birthday-run')
+      && !!document.getElementById('birthday-save-left')
+      && !!document.getElementById('birthday-save-right')
+      && !/id="birthday-save"/.test(html));
+    check('opening the birthday tab enlarges the window for two squares',
+      T.state.experimentWindow && T.state.experimentWindow.width >= 900
+      && T.state.experimentWindow.height >= 580,
+      T.state.experimentWindow && JSON.stringify(T.state.experimentWindow));
+    check('opening the birthday tab does not calculate',
+      fetchCalls.filter((c) => c.url === '/api/birthday').length === birthdayCalls);
+    set('birthday-when', '2026-05-25T15:30');
+    set('birthday-lat', '31.2');
+    set('birthday-lon', '121.5');
+    set('birthday-error', '2');
+    fire('birthday-run', 'click');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const bdayCall = fetchCalls.filter((c) => c.url === '/api/birthday').pop();
+    check('计算 sends the instant, site and libration error',
+      !!bdayCall && bdayCall.body.when.observer.lat === 31.2
+      && bdayCall.body.when.observer.lon === 121.5
+      && bdayCall.body.error === 2,
+      bdayCall && JSON.stringify(bdayCall.body));
+    check('the right preview and date stamp are filled',
+      /2026-06-24/.test(document.getElementById('birthday-right-stamp').textContent)
+      && document.getElementById('birthday-counter').textContent === '1 / 2',
+      `${document.getElementById('birthday-right-stamp').textContent} / `
+      + document.getElementById('birthday-counter').textContent + ' / '
+      + document.getElementById('birthday-status').textContent);
+    fire('birthday-next', 'click');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    check('下一个 moves to the next matching date',
+      document.getElementById('birthday-counter').textContent === '2 / 2');
     check('opening it calculates automatically',
       fetchCalls.filter((call) => call.url === '/api/surface-sun').length
         > sunCallsBeforeOpen);
@@ -6431,14 +7055,9 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
         document.getElementById('experiment-end').value),
       `${document.getElementById('experiment-start').value} / `
       + document.getElementById('experiment-end').value);
-    fire('experiment-step-toggle', 'click');
-    check('时间步长 is a collapsible control',
+    check('the solar-altitude time-step buttons are visible when the window opens',
       document.getElementById('experiment-step-wrap').hidden === false &&
-      document.getElementById('experiment-step-toggle')
-        .getAttribute('aria-expanded') === 'true');
-    check('时间步长 opens a nudge ladder, not a step menu',
-      (html.match(/data-range="experiment"/g) || []).length === 8 &&
-      !/<select[^>]*id="experiment-step"/.test(html));
+      (html.match(/data-range="experiment"/g) || []).length === 8);
     fire('experiment-range-toggle', 'click');
     check('坐标 opens the axis-range fields',
       document.getElementById('experiment-range').hidden === false &&
@@ -6638,6 +7257,20 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     check('fitting from an azimuth range does too',
       Math.abs((fitted.azMax - fitted.azMin) / (fitted.elMax - fitted.elMin) - 2) < 1e-9,
       JSON.stringify(fitted));
+    const savedView = T.state.skyView;
+    T.state.skyView = {azMin: 40, azMax: 180, elMin: -105, elMax: -35};
+    const low = T.skyEnsureView({w: 700, h: 350}, {}, {});
+    check('the altitude floor stops panning at −90° without changing the span',
+      low.elMin === -90 && low.elMax === -20, JSON.stringify(low));
+    T.state.skyView = {azMin: 30, azMax: 310, elMin: -85, elMax: 75};
+    const area = {x: 0, y: 0, w: 610, h: 810};
+    const capped = T.skyEnsureView(T.skyPlotLayout(area), {}, {});
+    const cappedPlot = T.skyPlotLayout(area, capped);
+    check('a tall sky chart uses the full physical altitude range and equal angular scales',
+      capped.elMin === -90 && capped.elMax === 90
+      && capped.azMin === 30 && capped.azMax === 310
+      && Math.abs(cappedPlot.w / cappedPlot.h - 280 / 180) < 1e-9);
+    T.state.skyView = savedView;
 
     const labelCtx = document.createElement('canvas').getContext('2d');
     labelCtx.font = '11px sans-serif';
@@ -6714,6 +7347,19 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
       && Math.abs(movedRun - run) > 1,
       JSON.stringify({ movedRun, run, track: T.labelTextTracks.disk[key] }));
     delete T.labelTextShift.disk[key];
+    drawn.length = 0;
+    const closedKey = 'Ring Test';
+    const closed = T.paintTextAlongPath(fake, {
+      label: 'RING', name_en: closedKey, class: 'mons',
+      outline_path: loop, text_path: loop, text_closed: true,
+    }, 12, '#ffffff', 0, '#000000', 'disk');
+    check('a closed typesetting path is tracked as a loop',
+      closed && drawn.length === 4
+      && T.labelTextTracks.disk[closedKey]
+      && T.labelTextTracks.disk[closedKey].loop === true,
+      JSON.stringify({ count: drawn.length,
+                       track: T.labelTextTracks.disk[closedKey] }));
+    delete T.labelTextTracks.disk[closedKey];
   }
 
   console.log('');
@@ -6916,23 +7562,43 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
   }
 
   console.log('');
-  console.log('the experiment window has two tabs and a calculator');
+  console.log('manual illumination in the simulation');
+  {
+    const selection = T.state.selection;
+    T.state.selection = {lon: 10, lat: -5, radiusFraction: 0.04, rotationDeg: 0, aspect: 1};
+    const before = diskRequests().length;
+    const regionRequest = () => fetchCalls.filter(call => call.url === '/api/region').at(-1).body;
+    set('lab-light-on', true);
+    fire('lab-light-on', 'change', {target: document.getElementById('lab-light-on')});
+    set('lab-light-direction', 'E');
+    set('lab-light-altitude', '12');
+    fire('lab-light-region', 'click');
+    await tick();
+    check('manual illumination renders only the selected simulation region',
+      diskRequests().length === before
+      && JSON.stringify(regionRequest().manual_sun) === JSON.stringify(
+        {lon: 10, lat: -5, direction: 'E', altitude_deg: 12}));
+    set('lab-light-on', false);
+    fire('lab-light-on', 'change', {target: document.getElementById('lab-light-on')});
+    fire('lab-light-region', 'click');
+    await tick();
+    check('disabling the lab restores real sunlight in the region',
+      regionRequest().manual_sun === null && document.getElementById('lab-light-direction').disabled);
+    T.state.selection = selection;
+  }
+
+  console.log('');
+  console.log('the calculator window');
   {
     T.state.manualMarks.push({ id: 98765, number: 1, lon: 12.34, lat: -5.67,
                               text: '标记点X' });
-    fire('experiment-open', 'click');
-    await tick();
-    fire('experiment-tab-calc', 'click');
-    check('the calculator tab shows its pane and hides the sun pane',
-      document.getElementById('experiment-pane-calc').hidden === false
-      && document.getElementById('experiment-pane-sun').hidden === true
-      && document.getElementById('experiment-reset-view').hidden === true);
-    check('the calculator is seeded from the main page',
-      !!document.getElementById('calc-when').value
-      && document.getElementById('calc-lat').value !== ''
-      && document.getElementById('calc-lon').value !== '');
-    const observerLat = document.getElementById('calc-lat').value;
-    const observerLon = document.getElementById('calc-lon').value;
+    const dockedTab = T.state.procTab;
+    fire('calculator-open', 'click');
+    check('the calculator opens in its own dialog and preserves the docked tab',
+      document.getElementById('calculator-backdrop').hidden === false
+      && T.state.procTab === dockedTab);
+    const observerLat = document.getElementById('lat').value;
+    const observerLon = document.getElementById('lon').value;
     check('the calculator can still read a manual lunar mark',
       [...document.getElementById('calc-mark').options]
         .some((option) => option.value === '98765'));
@@ -6942,10 +7608,30 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
       /12\.34/.test(document.getElementById('calc-mark-coord').textContent)
       && /5\.67°S/.test(document.getElementById('calc-mark-coord').textContent),
       document.getElementById('calc-mark-coord').textContent);
-    check('but it never rewrites the observer latitude/longitude',
-      document.getElementById('calc-lat').value === observerLat
-      && document.getElementById('calc-lon').value === observerLon,
-      `${document.getElementById('calc-lat').value}/${document.getElementById('calc-lon').value}`);
+    check('choosing a mark leaves the main observer unchanged',
+      document.getElementById('lat').value === observerLat
+      && document.getElementById('lon').value === observerLon);
+    set('calc-landform-start', '2026-12-03T00:00');
+    set('calc-landform-end', '2026-12-09T00:00');
+    const pointQuery = () => fetchCalls.filter(call => call.url === '/api/calculator').at(-1).body;
+    fire('calc-landform-run', 'click');
+    await tick();
+    check('the observing window uses the marks coordinates with the main observing site',
+      pointQuery().query.point.lon === 12.34 && pointQuery().query.point.lat === -5.67
+      && pointQuery().query.point.diameter_km === undefined
+      && pointQuery().when.observer.lat === Number(observerLat)
+      && /太阳高度 3–12°/.test(document.getElementById('calc-landform-summary').textContent)
+      && !document.getElementById('calc-landform-results').hidden);
+    set('calc-mark-diameter', '15');
+    fire('calc-landform-run', 'click');
+    await tick();
+    check('an optional diameter is sent for the manual surface point',
+      pointQuery().query.point.diameter_km === 15 && !document.getElementById('calc-mark-diameter-label').hidden);
+    set('calc-landform-name', 'different feature');
+    fire('calc-landform-name', 'input');
+    check('typing a named landform switches the lower calculator away from the mark',
+      !document.getElementById('calc-mark').value && document.getElementById('calc-mark-diameter-label').hidden);
+    set('calc-landform-name', '');
     T.state.manualMarks = T.state.manualMarks.filter(
       (mark) => mark.id !== 98765);
     check('下一次 + 月龄 only offers 相同, with the span and error off',
@@ -6997,19 +7683,12 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
 
     fire('calc-info-run', 'click');
     await new Promise((resolve) => setTimeout(resolve, 60));
-    const infoCall = fetchCalls.filter(
-      (call) => call.url === '/api/moon-report').pop();
-    check('the calculator asks for the complete moon report',
-      !!infoCall && !!infoCall.body.when
-      && infoCall.body.when.observer.lat !== undefined,
-      infoCall && JSON.stringify(infoCall.body.when));
-    check('its left pane is filled like the main moon readout',
-      /8\.48/.test(document.getElementById('calc-mi-age').textContent)
-      && /上弦月/.test(document.getElementById('calc-phase-name').textContent)
-      && !!T.state.calculatorInfo);
-
     const queryCall = fetchCalls.filter(
       (call) => call.url === '/api/calculator').pop();
+    check('the query uses the main observer and time',
+      JSON.stringify(queryCall?.body.when) === JSON.stringify({
+        ...evalIn(sandbox, 'whenPayload()'), viewpoint: 'earth',
+      }));
     check('the query carries the selected sentence',
       queryCall && queryCall.body.query.target === 'shadow'
       && queryCall.body.query.mode === 'same'
@@ -7055,28 +7734,11 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
     {
       const savedWhen = document.getElementById('when').value;
       const row = document.getElementById('calc-rows').children[0];
-      row.fire('click');
-      check('clicking a result row enables 同步选中时间到主界面',
-        document.getElementById('calc-to-main').disabled === false);
-      document.getElementById('calc-to-main').click();
+      row.fire('dblclick');
       await tick();
       check('the selected result time reaches the main page',
         document.getElementById('when').value !== savedWhen);
       document.getElementById('when').value = savedWhen;
-      document.getElementById('calc-from-main').click();
-      check('同步主界面时间 copies the main instant back',
-        document.getElementById('calc-when').value === savedWhen.slice(0, 16));
-    }
-    {
-      const before = T.state.calculatorSplit;
-      fire('calc-splitter', 'pointerdown', {
-        clientX: 300, preventDefault() {},
-      });
-      document.dispatchEvent({ type: 'pointermove', clientX: 360 });
-      document.dispatchEvent({ type: 'pointerup' });
-      check('the calculator columns have a draggable divider',
-        T.state.calculatorSplit > before,
-        `${before} -> ${T.state.calculatorSplit}`);
     }
     {
       check('the calculator table has a <colgroup> to size its columns',
@@ -7089,7 +7751,9 @@ const fire = (id, name, event) => document.getElementById(id).fire(name, event);
         T.setCalculatorColumnWidth('time', 3) === 40
         && T.state.calculatorColumnWidths.time === 40);
     }
-    fire('experiment-close', 'click');
+    fire('calculator-close', 'click');
+    check('closing the calculator dismisses its window',
+      document.getElementById('calculator-backdrop').hidden === true);
   }
 
   console.log('');

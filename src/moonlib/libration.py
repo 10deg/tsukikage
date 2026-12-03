@@ -612,7 +612,7 @@ def sweep(
         session.require_epoch(float(grid[0]), what="sweep start")
         session.require_epoch(float(grid[-1]), what="sweep end")
 
-    # Per-step site geometry: one azlcpo pair per step, evaluated in one call.
+    # Per-step elevation and elongation share the same apparent station rays.
     scan = scan_geometry(grid, site, with_horizontal=True)
     moon_elevation = np.asarray(scan.elevation_deg, dtype=float)
     sun_elevation = np.asarray(scan.sun_elevation_deg, dtype=float)

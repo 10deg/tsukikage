@@ -12,6 +12,8 @@ const { createRunner, readStatic } = require('./harness');
 
 const html = readStatic('index.html');
 const css = readStatic('style.css');
+const workspace = readStatic('workspace.js');
+const workspaceCss = readStatic('workspace.css');
 const jsRaw = readStatic('app.js');
 /* Strip comments before looking for calls: prose mentions of a function name
    are not calls, and "acos(rho)" inside an explanatory comment is not code. */
@@ -27,7 +29,9 @@ for (const m of js.matchAll(/\[\s*'([a-z-]+)',\s*\d\]/g)) {
   referenced.add(m[1]);
   referenced.add(m[1] + '-out');
 }
-for (const m of js.matchAll(/'([a-z-]+-out)'/g)) referenced.add(m[1]);
+for (const m of js.matchAll(/'([a-z-]+-out)'/g)) {
+  if (m[1] !== 'destination-out') referenced.add(m[1]);
+}
 
 /* This file's checks are mechanical and numerous, so it prints only failures
    and the summary; the other two harnesses print every check. */
@@ -60,7 +64,8 @@ const htmlIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
     unknown.length === 0, unknown.join(', '));
 }
 
-const missing = [...referenced].filter((id) => !htmlIds.has(id));
+const workspaceIds = new Set([...workspace.matchAll(/\.id = '([^']+)'/g)].map(m => m[1]));
+const missing = [...referenced].filter(id => !htmlIds.has(id) && !workspaceIds.has(id));
 check('every id the script uses exists in the markup', missing.length === 0, missing.join(', '));
 
 /* And no id is defined twice: `getElementById` would hand back the first one
@@ -91,7 +96,7 @@ const htmlClasses = new Set(
   [...html.matchAll(/\bclass="([^"]+)"/g)].flatMap((m) => m[1].split(/\s+/)).filter(Boolean)
 );
 const cssClasses = new Set([...css.matchAll(/\.([a-zA-Z][\w-]*)/g)].map((m) => m[1]));
-const styled = new Set([...cssClasses].filter((c) => htmlClasses.has(c)));
+const styled = new Set([...cssClasses, ...[...workspaceCss.matchAll(/\.([a-zA-Z][\w-]*)/g)].map(m => m[1])]);
 const unstyled = [...htmlClasses].filter((c) => !styled.has(c) && !jsHooks.has(c));
 check('every class has a rule', unstyled.length === 0, unstyled.join(', '));
 
@@ -107,7 +112,7 @@ check('every class has a rule', unstyled.length === 0, unstyled.join(', '));
  * Two rules were dead when this was added -- `.actions .spacer`, and a whole
  * `.actions` block whose live sibling is `.col-actions` -- and neither was
  * visible without it. */
-const jsStrings = [...js.matchAll(/'([^'\n]*)'|"([^"\n]*)"/g)]
+const jsStrings = [...(js + '\n' + workspace).matchAll(/'([^'\n]*)'|"([^"\n]*)"/g)]
   .map((m) => (m[1] === undefined ? m[2] : m[1])).join(' ');
 const jsMentions = new Set(jsStrings.match(/[A-Za-z][\w-]*/g) || []);
 const deadRules = [...cssClasses]
@@ -210,11 +215,21 @@ check('锐化半径 stops at 4 px',
 check('单帧预览 comes right after 终止',
   /id="anim-cancel">终止<\/button>[\s\S]{0,600}?id="anim-preview"/.test(html) &&
   /class="ghost mini"\s+id="anim-preview"/.test(html));
-/* 数据源 is the one control in 高级设置 that decides what the rest can do, so it
-   sits above the knobs rather than beside them. */
-check('数据源 is the first field in the advanced block',
-  /<summary>高级设置[\s\S]{0,900}?id="data-source"/.test(html) &&
+check('数据源 is a visible section before 高级设置',
+  /<section id="sim-data" aria-labelledby="sim-data-title">\s*<h4[^>]*>数据源<\/h4>[\s\S]*?id="data-source"[\s\S]*?<\/section>[\s\S]*?<details[^>]*id="light-advanced"/.test(html) &&
   /id="data-source-note"/.test(html));
+check('区域补片/金字塔 menus use the same 11 px type as the other field menus',
+  /\.source-field\s*>\s*select\s*\{[^}]*font-size:\s*11px/.test(css));
+check('下载 and 重新构建 sit on their parameter-name row, at its right',
+  /class="source-head"[\s\S]{0,320}?id="patch-download"[\s\S]{0,500}?id="patch-product"/
+    .test(html)
+  && /class="source-head"[\s\S]{0,320}?id="terrain-rebuild"[\s\S]{0,160}?id="pyramid-select"/
+    .test(html)
+  && />重新构建</.test(html)
+  && !/class="source-actions"/.test(html));
+check('数据源/星历/补片/金字塔 have no visible explanatory paragraphs',
+  ['data-source-note', 'ephemeris-note', 'patch-note', 'terrain-rebuild-note']
+    .every((id) => new RegExp(`id="${id}"[^>]*hidden`).test(html)));
 /* 下载 is two characters, not a paragraph: the button keeps its own width and
    its text on one line, and the product menu beside it gives ground instead. */
 check('区域高清补片的下载 button cannot be squeezed into a vertical label',
@@ -296,30 +311,39 @@ check('the surface and denoise labels keep their text on one line',
   /class="keep-label"[^>]*><span>表面<\/span>/.test(html) &&
   /class="keep-label"[^>]*><span>去条纹<\/span>/.test(html) &&
   /\.pane label\.keep-label > span\s*\{[^}]*white-space:\s*nowrap/.test(css));
-/* 天空位置的新控制：锁定视角、同步主界面，步长按钮独占一行。 */
+/* 特色功能的时间步进与其他控件共用工具栏。 */
 check('the sky window has a view lock and a main-clock sync',
   htmlIds.has('sky-lock-view') && htmlIds.has('sky-sync-main') &&
   /id="sky-lock-view"[^>]*aria-pressed="true"/.test(html));
-check('the sky time-step row is on its own line',
-  /\.sky-nudge\s*\{[^}]*flex:\s*1 0 100%/.test(css));
-check('the sky time-step buttons sit beside their button, not on a new line',
-  /class="sky-step"/.test(html) &&
-  /\.sky-step\s*\{[^}]*display:\s*inline-flex/.test(css) &&
-  /\.sky-step #sky-nudge\s*\{[^}]*flex:\s*0 0 auto/.test(css));
+check('featured time steps stay visible as a group inside the wrapping toolbar',
+  /<div class="feature-time-steps" id="sky-nudge" role="group"/.test(html) &&
+  /<div class="feature-time-steps" id="curve-nudge" role="group"/.test(html) &&
+  /<div class="feature-toolbar" id="curve-controls">/.test(html) &&
+  !/id="(?:sky-nudge-toggle|curve-nudge-toggle|experiment-step-toggle)"/.test(html) &&
+  /\.feature-time-steps\s*\{[^}]*flex-wrap:\s*nowrap/.test(css));
 check('the observation time control has a one-second step',
   /id="when"[^>]*step="1"/.test(html));
-check('the sky display options follow 同步到主界面, and 时间步长 follows 轨迹特写',
+check('the sky window groups time, display and save controls',
   (() => {
     const sync = html.indexOf('id="sky-sync-main"');
+    const nudge = html.indexOf('id="sky-nudge"');
     const span = html.indexOf('id="sky-span"');
-    const step = html.indexOf('id="sky-label-step"');
-    const closeup = html.indexOf('id="sky-closeup"');
-    const nudge = html.indexOf('id="sky-nudge-toggle"');
+    const label = html.indexOf('id="sky-label-step"');
+    const footer = html.indexOf('id="sky-foot"');
     const save = html.indexOf('id="sky-save"');
-    return sync >= 0 && span > sync && step > span
-      && closeup > step && nudge > closeup && save > nudge;
+    return sync > 0 && nudge > sync && span > nudge && label > span
+      && footer > label && save > footer;
   })());
-/* 事件预报的表格窗口与 CSV 出入口。 */
+check('the illumination lab opens as a movable popup beside the result resolution',
+  workspace.includes('registerPopup(labLight, labPanel, {below: true, movable: true})') &&
+  workspace.includes('scale.append(labLight, scalePreset, scaleInput)'));
+check('expanded simulation tools use the same columns for both rows',
+  /\.workspace-result-extras:not\(\[hidden\]\) \+ \.workspace-result-save-tools\s*\{[^}]*grid-template-columns: var\(--result-tool-columns\)/.test(workspaceCss));
+check('the Clair editor has a focusable scroll region and a visible thumb',
+  /id="clair-editor-body" tabindex="0"/.test(html) &&
+  /#clair-editor-body\s*\{[^}]*overflow:\s*auto/.test(workspaceCss) &&
+  workspaceCss.includes('#clair-editor-body::-webkit-scrollbar-thumb'));
+
 check('筛选可见 sits beside the table-window button and in its toolbar',
   (() => {
     const open = html.indexOf('id="event-window-open"');
@@ -363,8 +387,8 @@ check('the close-up save row keeps its resolution controls in one label',
     const preset = bar.indexOf('id="out-preset"');
     const field = bar.indexOf('id="out-px"');
     const closed = bar.indexOf('</label>', label);
-    return label >= 0 && ref > label && preset > ref && field > preset
-      && closed > field && /id="save-info"[^>]*>px</.test(bar);
+    return label >= 0 && ref > label && field > ref && preset > field
+      && closed > preset && /id="save-info"[^>]*>px</.test(bar);
   })());
 
 /* 饱和度 may now be pushed above 1; the cap is 3 in the markup, and the
@@ -392,14 +416,15 @@ check('the sharpen-method menu is wide enough for 高斯锐化 / 小波锐化',
   /\.sharpen-method-select\s*\{[^}]*width:\s*8\.4em/.test(css));
 check('the HDR switches are labelled HDR, not 带 HDR',
   !html.includes('带 HDR') && (html.match(/<span>HDR<\/span>/g) || []).length === 2);
+const diskSaveMenu = html.slice(html.indexOf('id="disk-save-bar"'), html.indexOf('id="disk-save"'));
+check('the eclipse grade and its strength are in the full-disk save menu',
+  diskSaveMenu.includes('id="eclipse-photo-hdr"') &&
+  diskSaveMenu.includes('id="eclipse-photo-strength"'));
 check('every nudge button is labelled with its own step',
   (() => {
     const nudges = [...html.matchAll(/data-nudge="([^"]+)"[\s\S]{0,160}?>([^<\n]*)</g)]
       .map((m) => [m[1], m[2].trim()]);
-    // 8 for the observer's instant, 16 for the animation (a row under 开始 *and*
-    // one under 结束), 8 inside the sky window and 8 in 实验功能, which walks its
-    // whole range.  事件预报 has none: its two ends are typed.
-    return nudges.length === 40 && nudges.every(([step, text]) => step === text);
+    return nudges.length === 56 && nudges.every(([step, text]) => step === text);
   })());
 check('and every range nudge says which range it moves',
   (() => {
@@ -415,12 +440,8 @@ check('and every range nudge says which range it moves',
             && counts['anim-end'] === 8 && counts['sky'] === 8
             && counts.experiment === 8);
   })());
-/* Two rows of nudges, each with the steps that row is about: the observer's
-   instant (w/d/h/m) and a range in the animation (d/h/15m/m). */
-check('and each row offers the steps it was asked for',
-  ['-1w', '-1d', '-1h', '-1m', '+1m', '+1h', '+1d', '+1w']
-    .every((step) => html.includes(`data-nudge="${step}"`)) &&
-  ['-15m', '+15m'].every((step) => html.includes(`data-nudge="${step}"`)));
+check('the observer clock has 此刻 and no fixed step row',
+  /id="sync-now"[^>]*>此刻<\/button>/.test(html) && !html.includes('id="time-nudge"'));
 
 /* Every field the readout reaches for must be optional-safe: the two endpoints
    do not have to carry identical payloads, and a missing one must degrade the

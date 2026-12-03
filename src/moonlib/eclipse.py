@@ -16,14 +16,11 @@ also carries the vectors a renderer needs:
   a colour for the last direct rays, and the refracted glow of the atmosphere
   inside the umbra.
 
-The atmosphere is deliberately more than a black disc.  Light bent around the
-Earth's limb keeps the umbra filled with a copper-red glow, and the part that
-grazes the ozone layer arrives cyan: that is the **turquoise band** at the
-umbral rim.  The brightness used here is an order of magnitude brighter than
-the physical one so that the band survives an ordinary 8-bit exposure; it is a
-display convention, not a claim about the sky.  The colour is physical: ozone's
-Chappuis band absorbs the red end, which is exactly why the band looks
-turquoise rather than white.
+Atmospheric refraction sends copper light into the umbra. Higher paths
+through the ozone layer add a narrow cyan band near its rim. The three RGB
+profiles approximate a typical atmosphere as functions of the point's
+position in the Earth's shadow. Individual eclipses also depend on aerosols,
+clouds and the composition of the atmosphere along the Earth's limb.
 """
 
 from __future__ import annotations
@@ -67,18 +64,14 @@ LUNAR_ECLIPSE_LABELS: Dict[str, Tuple[str, str]] = {
     "total": ("月全食", "Total lunar eclipse"),
 }
 
-#: How bright the refracted light is, as a fraction of the direct sunlight at
-#: normal incidence.  The physical rim is roughly 1e-3 and the deepest umbra
-#: 1e-4; these numbers are ten times that so that a single 8-bit exposure shows
-#: the red interior and the cyan rim at the same time.  They are display
-#: conventions and are named as such.
-REFRACTED_RED_EDGE = 5.0e-3
-REFRACTED_TEAL_EDGE = 1.0e-2
-REFRACTED_AMBER_EDGE = 1.0e-3
-#: The warm colour of the deep umbra, and the ozone blue of the rim.
-RED_TINT = (1.0, 0.16, 0.05)
-AMBER_TINT = (1.0, 0.42, 0.12)
-TEAL_TINT = (0.04, 0.92, 0.80)
+#: Reference RGB illumination at the umbral rim, in units of unobscured
+#: solar illumination. Display exposure controls how much of it is visible.
+REFRACTED_RED_EDGE = 7.5e-4
+REFRACTED_TEAL_EDGE = 1.6e-3
+REFRACTED_AMBER_EDGE = 2.5e-4
+RED_TINT = (1.0, 0.21, 0.08)
+AMBER_TINT = (1.0, 0.50, 0.22)
+TEAL_TINT = (0.12, 0.95, 0.82)
 
 
 def _angular_radius_deg(radius_km: float, distance_km: np.ndarray) -> np.ndarray:
@@ -212,7 +205,7 @@ class LunarEclipse:
         Returns ``sun_visible`` (0..1), ``sun_tint`` (``n, 3``), ``refracted``
         (``n, 3``, a fraction of normal-incidence sunlight) and
         ``earth_direction`` (``n, 3``, the unit vector from each point to the
-        Earth).  Only the points in the umbra receive ``refracted`` light; the
+        Earth).  The refracted light extends slightly into the penumbra; the
         penumbra gets a partial direct Sun with a slightly reddened edge.
         """
         points = np.asarray(points, dtype=np.float64)
@@ -233,62 +226,37 @@ class LunarEclipse:
         covered = _disk_overlap_fraction(separation, earth_angle, sun_angle)
         sun_visible = 1.0 - covered
 
-        # The umbra's edge, point by point: the Earth's disc minus the Sun's,
-        # stretched the conventional 2 %.  ``depth`` runs from 0 at that edge
-        # to 1 at the centre of the shadow.
+        # Distances are measured from the Earth's shadow rim. The solar
+        # radius sets a common angular scale for the penumbra and the
+        # atmosphere, moving with the Earth and Sun throughout the eclipse.
         umbra = np.maximum((earth_angle - sun_angle) * UMBRA_ENLARGEMENT, 1e-9)
-        depth = np.clip((umbra - separation) / umbra, 0.0, 1.0)
-        # Ramp the atmosphere in just inside the rim rather than switching it
-        # on at the geometric boundary: the visible band is a strip, not a
-        # step, and the strip is about the Sun's own angular width deep.
-        gate = _smoothstep((umbra - separation) / np.maximum(0.25 * sun_angle, 1e-9))
+        signed_depth = umbra - separation
+        depth = np.clip(signed_depth / umbra, 0.0, 1.0)
+        rim = signed_depth / np.maximum(sun_angle, 1e-9)
+        gate = _smoothstep((rim + 0.17) / 0.23)
 
-        red = REFRACTED_RED_EDGE * np.exp(-1.5 * depth) * gate
-        # The ozone band sits just inside the umbral rim.  During a total
-        # eclipse no point of the Moon reaches the rim itself -- the shallowest
-        # visible ground is ``(umbra - separation - moon_radius)`` into the
-        # shadow -- so the band follows the Moon's own nearest limb instead.
-        # Otherwise it would be mathematically present and never once visible,
-        # which is the opposite of the effect observers report.
-        centre_umbra = max(float(self.umbra_radius_deg), 1e-9)
-        depth_floor = float(np.clip(
-            (centre_umbra - float(self.separation_deg)
-             - float(self.moon_radius_deg)) / centre_umbra,
-            0.0, 0.9,
-        ))
-        teal_centre = depth_floor + (0.035 if self.kind == "total" else 0.035)
-        teal_width = 0.04 if self.kind == "total" else 0.025
-        teal = REFRACTED_TEAL_EDGE * np.exp(
-            -0.5 * ((depth - teal_centre) / teal_width) ** 2
-        ) * gate
-        amber = REFRACTED_AMBER_EDGE * np.exp(
-            -0.5 * ((depth - (teal_centre + 0.16)) / 0.16) ** 2
-        ) * gate
-        refracted = (
-            red[:, None] * np.asarray(RED_TINT)[None, :]
-            + amber[:, None] * np.asarray(AMBER_TINT)[None, :]
-            + teal[:, None] * np.asarray(TEAL_TINT)[None, :]
-        )
-
-        # The last direct rays graze the atmosphere, so just outside the umbra
-        # they are noticeably redder than the Sun's own colour.
-        near_edge = np.where(
-            separation > umbra,
-            np.exp(-0.5 * ((separation - umbra) / np.maximum(0.18 * sun_angle, 1e-9)) ** 2),
-            0.0,
-        )
-        sun_tint = np.stack(
-            (
-                np.ones_like(near_edge),
-                1.0 - 0.25 * near_edge,
-                1.0 - 0.45 * near_edge,
-            ),
+        red = REFRACTED_RED_EDGE * np.exp(-2.7 * depth)
+        # The longer paths that reach the deep umbra attenuate green and
+        # blue more strongly. Shading stays progressively redder and darker.
+        copper = np.stack(
+            (red, red * RED_TINT[1] * np.exp(-1.55 * depth),
+             red * RED_TINT[2] * np.exp(-2.15 * depth)),
             axis=1,
         )
-        # Diffraction and refraction blur the edge by roughly the Sun's
-        # angular size; keeping the direct and refracted terms disjoint avoids
-        # a bright seam exactly where they meet.
-        refracted = refracted * (sun_visible < 1e-3)[:, None]
+        teal = REFRACTED_TEAL_EDGE * np.exp(-0.5 * ((rim - 0.11) / 0.13) ** 2)
+        amber = REFRACTED_AMBER_EDGE * np.exp(-0.5 * ((rim - 0.56) / 0.46) ** 2)
+        refracted = gate[:, None] * (
+            copper + amber[:, None] * np.asarray(AMBER_TINT)
+            + teal[:, None] * np.asarray(TEAL_TINT)
+        )
+
+        # The direct crescent reddens near the rim. The two terms overlap
+        # continuously where the last direct rays and refracted light coexist.
+        near_edge = np.exp(-0.5 * ((rim + 0.045) / 0.18) ** 2)
+        sun_tint = np.stack(
+            (np.ones_like(rim), 1.0 - 0.16 * near_edge, 1.0 - 0.32 * near_edge),
+            axis=1,
+        )
         return {
             "sun_visible": sun_visible,
             "sun_tint": sun_tint,

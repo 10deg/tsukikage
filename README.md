@@ -4,8 +4,17 @@
 
 ## 当前版本：
 
-光照模拟 1.7.7  
-月面地图 1.2.0
+光照模拟 1.8.0\
+月面地图 1.3.0
+
+---
+
+## 1.8.0 / 1.3.0 更新
+
+- **界面与性能**　光照模拟和月面地图采用全新界面，调整了控件布局与操作流程。光照渲染、事件预报计算及地图操作更快。
+- **事件预报**　「当日推荐」按当前观测地点和日期列出可见事件。Clair-Obscur Effects 支持编辑内置事件和添加自定义事件。
+- **高分辨率与自定义光照**　安装高分辨率 DEM 后，可从全月面视图生成高分辨率图像。
+- **照片纹理与月面地图**　导入自摄月面照片和由 [MoonLabeler](https://github.com/Fluorine7/MoonLabeler) 导出的 v2 校准配置，可生成带照片纹理的 3D 地形模型并模拟拍摄时的光照。地图修复了部分线状地貌的错误轮廓。
 
 ---
 
@@ -25,11 +34,13 @@
 
 ### 光照模拟页面
 
-![Tsukikage 光照模拟](assets/screenshot_01.png)
+![Tsukikage 光照模拟](assets/screenshot1.png)
 
 ### 月面地图页面
 
-![Tsukikage 月面地图](assets/screenshot_02.png)
+![Tsukikage 月面地图的 3D 球面与地貌标注](assets/screenshot2.png)
+
+![Tsukikage 月面地图的高程叠加](assets/screenshot3.png)
 
 ---
 

@@ -767,27 +767,40 @@ button[aria-pressed="true"] {
   border-radius: 6px;
   background: rgba(15, 17, 22, .74);
 }
-/* 测量工具's profile: a small black panel under the preview controls.  It is a
-   chart, not a control -- nothing here takes a press. */
+/* 测量工具的浮动高程图 */
 .measure-chart {
   position: absolute;
   top: 38px;
   left: 8px;
-  z-index: 3;
-  pointer-events: none;
+  z-index: 6;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  width: 254px;
+  height: 118px;
+  box-sizing: border-box;
   padding: 2px;
   border: 1px solid rgba(255, 255, 255, .28);
   border-radius: 4px;
-  /* 背景带一定透明度: the panel floats over the picture, so the ground under it
-     stays visible; the canvas itself is clear and the curve is white. */
-  background: rgba(0, 0, 0, .58);
-  line-height: 0;
+  background: rgba(0, 0, 0, .64);
 }
 .measure-chart[hidden] { display: none; }
-.measure-chart canvas {
-  display: block;
-  width: 248px;
-  height: 96px;
+.measure-chart canvas { display: block; width: 100%; height: 100%; min-height: 0; }
+.measure-chart-bar {
+  padding: 2px 6px;
+  color: var(--ink-dim);
+  font-size: 10px;
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
+.measure-chart-resize {
+  position: absolute;
+  inset: auto 0 0 auto;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+  touch-action: none;
+  background: linear-gradient(135deg, transparent 60%, var(--ink-dim) 61%, var(--ink-dim) 67%, transparent 68%);
 }
 /* Armed, the tool owns the pointer, so the body keeps the drawing cursor even
    where a label or the ruler would otherwise offer a move. */
@@ -858,6 +871,9 @@ button[aria-pressed="true"] {
 .disk-save-bar > * { font-size: 10.5px; }
 .disk-save-bar .check { gap: 4px; }
 .disk-save-bar .check { margin: 0; }
+.disk-eclipse-photo { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.disk-eclipse-photo input[type="range"] { width: 66px; }
+.disk-eclipse-photo output { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; }
 .disk-save-bar select { width: auto; padding: 1px 4px; }
 /* A file input that has to be clickable, so it cannot be `display: none`. */
 .offscreen {
@@ -887,7 +903,6 @@ button[aria-pressed="true"] {
 .disk-save-bar #out-px { width: 5.6em; padding: 1px 5px; text-align: right; }
 .disk-save-bar .unit { white-space: nowrap; }
 /* Its own width, or `width: 100%` on a flex row runs it into 格式 next door. */
-.disk-save-bar #disk-earthshine-gain,
 .disk-save-bar #region-earthshine-gain {
   width: 3.4em;
   padding: 1px 4px;
@@ -1309,46 +1324,24 @@ button.icon.reset { font-size: 9px; line-height: 17px; }
   font-size: 10px;
 }
 
-/* 生成动画 的几行是短数字与短菜单：控件按自己内容的宽度，不拉满整栏。 */
-#proc-animation .param-row input[type="number"],
-#proc-animation .param-row #anim-step,
-#proc-animation .param-row select { flex: 0 0 auto; }
-#proc-animation .param-row input[type="number"],
-#proc-animation .param-row #anim-step {
-  width: 5em;
-  text-align: right;
-  padding: 1px 5px;
+/* Keep the animation pickers and adjacent values on a common baseline. */
+#proc-animation select,
+#proc-animation .event-when > input,
+#proc-animation .param-row :is(input[type="number"], input[type="text"]) {
+  box-sizing: border-box;
+  height: 26px;
+  margin: 0;
+  padding-block: 0;
 }
-#proc-animation .param-row select { width: auto; max-width: 100%; }
-/* 时间步长's menu carries 自定义… as an option, so it needs room for four
-   Chinese characters; the custom field beside it holds only a short number. */
-#proc-animation #anim-step { width: 6.4em; text-align: left; }
+#proc-animation .param-row > label { margin: 0; }
+#proc-animation .param-row select { flex: 0 1 auto; width: auto; }
+#proc-animation .param-row input[type="number"] { width: 5em; padding-inline: 5px; }
+#proc-animation #anim-step { width: 6.4em; }
 #proc-animation #anim-step-custom { width: 4.8em; }
-/* 物理分辨率's menu is the one select here whose options are long enough to
-   eat the row; the 原生 option is 10 full-width characters, which left the
-   km/px unit sitting ~11 px off the right edge.  The label is shorter now, and
-   this lets the menu give ground as well, so a narrower pane can never pin the
-   unit against the edge. */
-#proc-animation #anim-kmpx-preset { flex: 0 1 auto; }
-/* 采样 / 平滑 share one row: they are the two answers to "how clean is this
-   frame", and each is a one-word label with a short menu after it.  `.row`
-   only carries a top margin, so without an explicit bottom one the 范围 row
-   below rides straight up against these two menus -- the pane's rhythm is
-   9 px (the margin every `.param-row` already ends with). */
-#proc-animation .anim-quality { gap: 10px; margin-bottom: 9px; }
-#proc-animation .anim-quality select { width: auto; min-width: 5.2em; }
-/* 采样 is the first control in the panel's column, so its menu has to line up
-   with the menus above and below it.  Its label takes the same 5.4 em gutter
-   and the same 7 px gap the `.param-row`s use, which lands the menu on the same
-   x as every other control.
- *
- * `flex: 0 0 auto` is what keeps it there.  Left to shrink, the label gives way
- * at the menu rather than at the row -- `select` inherits `min-width: 0` from
- * the base rule, so a squeezed label collapses its menu instead of wrapping. */
-#proc-animation .anim-quality .check.inline { flex: 0 0 auto; gap: 7px; }
-#proc-animation .anim-quality .slider-label { flex: 0 0 5.4em; }
+#proc-animation #anim-samples { min-width: 5.2em; }
+#proc-animation #anim-kmpx-preset { flex: 1 1 auto; }
 #proc-animation #anim-timestamp-margin { width: 4.4em; text-align: right; }
-#proc-animation #anim-px { width: 5.5em; text-align: right; padding: 1px 5px; }
+#proc-animation #anim-px { width: 5.5em; text-align: right; padding-inline: 5px; }
 #proc-animation .progress { margin: 2px 0 4px; }
 /* 每像素尺度与跨度/帧数 share one line at the bottom of the pane: both answer
    "what will this run produce", and the scale on a line of its own used to sit
@@ -1471,8 +1464,9 @@ button.icon.reset { font-size: 9px; line-height: 17px; }
   border-radius: 10px;
   background: var(--panel);
   box-shadow: 0 18px 70px rgba(0, 0, 0, .62);
-  min-width: 420px;
-  min-height: 240px;
+  box-sizing: border-box;
+  min-width: min(420px, calc(100vw - 8px));
+  min-height: min(240px, calc(100vh - 8px));
 }
 /* The window is a movable, resizable surface: the header is the move grip and
    these eight strips are the border. */
@@ -1666,6 +1660,7 @@ button.icon.reset { font-size: 9px; line-height: 17px; }
   line-height: 24px;
   color: var(--ink-dim);
   white-space: nowrap;
+  margin: 0;
 }
 #proc-events .event-clair select {
   width: 100%;
@@ -1676,6 +1671,7 @@ button.icon.reset { font-size: 9px; line-height: 17px; }
   line-height: 24px;
   box-sizing: border-box;
   vertical-align: middle;
+  margin: 0;
 }
 #proc-events .event-clair button {
   height: 24px;
@@ -1683,6 +1679,33 @@ button.icon.reset { font-size: 9px; line-height: 17px; }
   font-size: 10px;
   line-height: 22px;
 }
+#clair-editor .event-tool { min-width: 0; }
+.clair-editor-table th button {
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.clair-editor-table tbody tr { cursor: auto; }
+.clair-editor-table tbody td { padding: 4px 6px; }
+.clair-editor-table input {
+  width: 145px;
+  min-width: 0;
+  margin: 0;
+  padding: 4px 6px;
+  font-size: inherit;
+}
+.clair-editor-table input[inputmode="decimal"] { width: 84px; }
+.clair-editor-table input[data-clair-title] { width: 198px; }
+.clair-editor-table td:first-child { padding-inline: 9px; }
+.clair-editor-table [data-error="true"], #clair-editor-status[data-error="true"] {
+  color: var(--danger, #e58d82);
+}
+.clair-editor-foot { gap: 8px; }
+#clair-editor-status { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.clair-editor-foot button { white-space: nowrap; }
 
 /* A folded-away block of advanced settings (高级设置). */
 details.fold { margin-top: 7px; }
@@ -2066,18 +2089,57 @@ details.fold .grid2 { margin-top: 5px; }
   min-width: 0;
 }
 .proc-panel .slider-row.wide output { min-width: 3.2em; }
-/* 3D模型: the panel is a two-column form like 模拟设置, not a row of short
-   fields with a gutter.  Every menu and number field therefore fills its cell,
-   and the export buttons share the same two columns instead of each taking a
-   different width. */
-.proc-panel .mesh-shape-row {
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  margin: 0 0 9px;
+.proc-panel :is(.mesh-fields, .mesh-actions) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
 }
-.proc-panel .mesh-actions { gap: 7px 9px; margin: 0 0 5px; }
-.proc-panel .mesh-actions button { width: 100%; }
+.proc-panel .mesh-fields > label { min-width: 0; margin: 0; }
+.proc-panel .mesh-fields :is(input[type="number"], select) {
+  height: 24px;
+  padding-block: 1px;
+}
+#mesh-selection-controls {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  margin-block: 7px;
+}
+.proc-panel .mesh-shape-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.mesh-shape-row #mesh-reset { float: none; margin-inline-start: auto; }
+.proc-panel .mesh-actions { margin: 7px 0 5px; }
+.proc-panel .mesh-actions button { width: 100%; min-width: 0; min-height: 26px; }
 .proc-panel .mesh-actions .wide { grid-column: 1 / -1; }
+.mesh-photo {
+  border-top: 1px solid var(--line);
+  margin-top: 10px;
+  padding-top: 9px;
+}
+.mesh-photo > h3 { margin: 0 0 6px; font-size: 11px; }
+.mesh-photo-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 6px 8px;
+  margin-bottom: 6px;
+}
+.mesh-photo-row > button { flex: 1 0 auto; min-height: 32px; }
+.mesh-photo-scale {
+  display: grid;
+  flex: 2 1 11em;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 6px;
+}
+.mesh-photo-scale > label { margin: 0; white-space: nowrap; }
+.mesh-photo-scale > :is(select, input) { box-sizing: border-box; height: 32px; }
+.mesh-photo-scale > input { grid-column: 2; text-align: right; }
+.mesh-photo-status { margin: 0 0 6px; color: var(--ink-dim); font-size: 10.5px; overflow-wrap: anywhere; }
+.mesh-photo-status[role="alert"] { color: #f7768e; }
 .proc-panel .grid2 > label > .pick-row .unit {
   flex: 0 0 auto;
   color: var(--ink-dim);
@@ -2378,120 +2440,81 @@ h2 .mini.curve-open:hover {
   gap: 6px;
 }
 .sky-head-tools button { padding: 3px 8px; font-size: 10.5px; }
-.sky-badge {
-  padding: 1px 7px;
-  border: 1px solid var(--accent);
-  border-radius: 999px;
-  color: var(--accent);
-  font-size: 10px;
-  white-space: nowrap;
-}
-.sky-controls {
+.feature-toolbar {
   flex: 0 0 auto;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  max-height: min(36dvh, 220px);
+  overflow: auto;
+  scrollbar-width: thin;
+  font-size: 11px;
+}
+.feature-toolbar,
+.feature-time-fields,
+.feature-time-steps,
+.feature-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  /* 设置项多了以后，12 px 的横向空隙会把“同一排”折成两三排；8 px 仍分得开
-     相邻控件，但让时间跨度、标注间隔和三个复选框跟同步按钮留在一条线上。 */
-  gap: 4px 8px;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--line);
-  background: var(--panel-2);
-  font-size: 11px;
+  gap: 4px 7px;
+  min-width: 0;
 }
-.sky-controls > label {
-  display: flex;
+.feature-toolbar > :is(.feature-time-fields, .feature-time-steps, .feature-actions) {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+.feature-toolbar label {
+  display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   margin: 0;
   white-space: nowrap;
 }
-/* 天空位置图自己的时刻：日期/时间/时区三件套与一排 ± 步长。它们与下面的
-   显示选项是两类东西——一类是"看哪一刻"，一类是"怎么画"，所以中间一条线分开。 */
-.sky-controls.sky-when-row {
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 7px;
+.feature-toolbar :is(label > input, label > select, .pick-row) { margin: 0; }
+.feature-toolbar :is(select, input:not([type="checkbox"])) {
+  width: auto;
+  height: 24px;
+  padding-block: 1px;
+  box-sizing: border-box;
 }
-.sky-nudge {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  /* 曲线图的时间步长是“拨钟”的动作，独占一行放在日期/时间/时区下面；
-     天空位置图的同一排由下面的 .sky-step 覆盖为紧挨按钮。 */
-  flex: 1 0 100%;
+.feature-toolbar input:is([type="date"], [type="time"]) {
+  padding-inline: 4px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--panel-2);
+  color: var(--ink);
+  font: inherit;
 }
-/* 天空位置图的步长排在触发按钮右边，不再独占一行：按钮和展开的 ± 是一个
-   不可拆开的整体，行内放不下时整组换行，而不是把 ± 单独挤到下一行。 */
-.sky-step {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: 0 0 auto;
+.feature-toolbar input[type="number"] { width: 4.6em; padding-inline: 4px; }
+.feature-toolbar input[type="datetime-local"] { width: 13.2em; }
+.feature-toolbar button { min-height: 24px; padding-block: 2px; white-space: nowrap; }
+.feature-toolbar button.mini { float: none; }
+.feature-time-steps {
+  flex-wrap: nowrap;
+  gap: 3px;
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: thin;
 }
-.sky-step #sky-nudge {
-  flex: 0 0 auto;
-}
-#sky-sync-main { flex: 0 0 auto; }
-.sky-nudge button.mini {
-  float: none;
-  padding: 0 5px;
-  line-height: 16px;
-  font-size: 10px;
+.feature-time-steps > * { flex: 0 0 auto; }
+.feature-time-steps > span { margin-right: 3px; color: var(--ink-dim); }
+.feature-time-steps button.mini {
+  min-width: 31px;
+  padding: 1px 5px;
   font-variant-numeric: tabular-nums;
 }
-#sky-now { padding: 0 7px; }
 
-.sky-controls input[type="number"] {
-  width: 4.4em;
-  padding: 1px 4px;
-  text-align: right;
-}
-.sky-controls select { width: auto; }
-/* 曲线图的主工具栏只放"画哪一种、看哪一段、横纵轴是什么"；线型、点样式、
-   坐标范围和反向轴收进两个下拉面板，避免窗口上方折成四五排。 */
+.feature-time-steps button.mini:focus-visible { outline-offset: -2px; }
 .curve-toolbar {
   position: relative;
   flex: 0 0 auto;
 }
-#curve-controls {
-  gap: 4px 7px;
-  padding: 4px 9px;
-}
-.curve-when,
-.curve-earth,
-.curve-axis,
-#curve-when,
-#curve-earth,
-#curve-axis {
-  /* The group itself disappears as a box; its children become ordinary flex
-     items of the toolbar and wrap only when the row is genuinely full. */
-  display: contents;
-}
-.curve-when label,
-.curve-earth label,
-.curve-axis label,
-#curve-when label,
-#curve-earth label,
-#curve-axis label {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin: 0;
-  white-space: nowrap;
-}
-#curve-date { width: 9.6em; }
-#curve-time { width: 6.2em; }
-#curve-nudge {
-  flex: 0 1 auto;
-  gap: 2px;
-}
-#curve-nudge button.mini {
-  float: none;
-  padding: 0 5px;
-  line-height: 16px;
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
+.curve-earth, .curve-axis { display: contents; }
+
+#curve-date, #sky-date { width: 10.5em; }
+#curve-time, #sky-time { width: 7.3em; }
+#curve-tz { width: 3.8em; }
 #curve-kind { max-width: 9.5em; }
 #curve-xaxis, #curve-yaxis { max-width: 7.4em; }
 #curve-earth-model { max-width: 13.5em; }
@@ -2554,7 +2577,6 @@ h2 .mini.curve-open:hover {
   border-color: var(--accent);
   color: var(--accent);
 }
-#curve-foot .sky-hint { display: none; }
 #curve-foot #curve-summary {
   flex: 1 1 auto;
   min-width: 0;
@@ -2622,11 +2644,6 @@ h2 .mini.curve-open:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sky-hint {
-  margin-left: auto;
-  white-space: nowrap;
-  color: #6b7280;
-}
 /* Edge and corner grips.  They are transparent until hovered, so the window
    border is the only thing seen at rest -- and every one of them is outside the
    plot, so it cannot be confused with dragging an axis limit. */
@@ -2647,11 +2664,10 @@ h2 .mini.curve-open:hover {
 
 @media (max-width: 640px) {
   .sky-window { min-width: 0; min-height: 0; }
-  .sky-controls { gap: 4px 8px; }
   .sky-save { margin-left: 0; }
 }
 
-.sky-controls .unit, .sky-save .unit { color: var(--ink-dim); }
+.feature-toolbar .unit, .sky-save .unit { color: var(--ink-dim); }
 
 /* 卫星坑的 A/a 格式开关：一个带边框的字母按钮，和旁边的名称菜单同高。 */
 .format-toggle {
@@ -2782,19 +2798,12 @@ h2 .mini.curve-open:hover {
 }
 .experiment-pane[hidden] { display: none; }
 .experiment-naked { min-height: 0; }
-.experiment-row-primary { align-items: flex-end; }
-.experiment-row-time { border-top: 1px solid var(--line); }
-.experiment-divider {
-  align-self: stretch;
-  width: 1px;
-  margin: 0 2px 0 auto;
-  background: var(--line);
-}
 .experiment-alt-filter {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   flex-wrap: wrap;
   gap: 4px 5px;
+  max-width: 100%;
   font-size: 10.5px;
   white-space: nowrap;
 }
@@ -2802,55 +2811,24 @@ h2 .mini.curve-open:hover {
 .experiment-alt-filter input[type="number"] { width: 4.7em; }
 .experiment-filter-dash { color: var(--ink-dim); }
 .experiment-filter {
-  margin-left: 3px;
   padding: 2px 13px;
   border: 1px solid var(--accent);
   color: var(--ink);
 }
 .experiment-filter:hover { background: rgba(122, 162, 247, .12); }
-/* ── 计算器标签页 ─────────────────────────────────────────────────────── */
-.experiment-calc { min-height: 0; }
-.calc-top {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: flex-end;
-  flex-wrap: wrap;
-  gap: 4px 8px;
-  padding: 4px 8px;
-  border-bottom: 1px solid var(--line);
-  background: var(--panel-2);
-}
-.calc-top label { font-size: 10.5px; }
-.calc-top input,
-.calc-top select,
-.calc-top button {
-  height: 28px;
-  box-sizing: border-box;
-}
-.calc-top input[type="datetime-local"] { width: 11.4em; }
-.calc-top input[type="number"] { width: 7.4em; }
-.calc-top .calc-mark-pick select { max-width: 12em; }
+/* ── 计算器窗口 ─────────────────────────────────────────────────────── */
+.calc-mark-pick select { max-width: 12em; }
 .calc-mark-coord {
   align-self: center;
   color: var(--ink-dim);
   font-size: 10px;
   white-space: nowrap;
 }
-.calc-top .calc-run { margin-left: auto; }
 #ephemeris-mode { min-width: 0; }
 #ephemeris-apply, #map-ephemeris-apply {
   flex: 0 0 auto;
   min-width: 3.4em;
   white-space: nowrap;
-}
-/* These two are secondary actions: keep the earlier mini height and let the
-   row's flex-end alignment put their bottom on the same line as the inputs. */
-.calc-top #calc-from-main,
-.calc-top #calc-to-main {
-  height: auto;
-  padding: 0 6px;
-  line-height: 15px;
-  font-size: 10px;
 }
 .calc-run {
   min-width: 76px;
@@ -2860,89 +2838,53 @@ h2 .mini.curve-open:hover {
   color: var(--ink);
 }
 .calc-run:hover { background: rgba(122, 162, 247, .14); }
-.calc-body {
-  --calc-left: 27%;
-  flex: 1 1 auto;
-  min-height: 0;
-  display: grid;
-  grid-template-columns: var(--calc-left) 5px minmax(0, 1fr);
-  gap: 0;
-  padding: 6px 8px;
-  overflow: hidden;
-}
-.calc-splitter {
-  align-self: stretch;
-  width: 5px;
-  cursor: col-resize;
-  border-radius: 3px;
-  background: var(--line);
-}
-.calc-splitter:hover { background: var(--accent); }
-.calc-body.splitting { user-select: none; }
-.calc-body.splitting .calc-splitter { background: var(--accent); }
-.calc-left {
-  min-width: 0;
-  min-height: 0;
+.feature-toolbar #calc-scope { width: 6em; }
+.feature-toolbar #calc-span-value { width: 3.6em; }
+.feature-toolbar #calc-span-unit { width: 3.5em; }
+.feature-toolbar #calc-target { width: 11.2em; }
+.feature-toolbar #calc-mode { width: 4.6em; }
+.calc-landform { flex: 0 1 auto; min-height: 0; overflow: auto; }
+.calc-landform summary { cursor: pointer; padding: 4px; }
+.calc-landform #calc-landform-name { width: 12em; }
+.calc-landform-results { max-height: 180px; overflow: auto; }
+.lab-light-fields,
+.lab-light-actions {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  overflow: auto;
-  padding-right: 3px;
-}
-.calc-phase {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 4px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel-2);
-}
-.calc-phase canvas {
-  flex: 0 0 auto;
-  width: 72px;
-  height: 72px;
-}
-.calc-phase-text {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 10.5px;
-  color: var(--ink-dim);
-}
-.calc-phase-text b { color: var(--ink); font-size: 12px; }
-.calc-readout { font-size: 10.5px; }
-.calc-readout dt, .calc-readout dd { line-height: 1.5; }
-.calc-readout #calc-mi-dist { white-space: nowrap; }
-.calc-right {
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.calc-query {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
   flex-wrap: wrap;
-  gap: 5px 6px;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel-2);
-  font-size: 10.5px;
+  align-items: center;
+  gap: 6px 8px;
 }
-.calc-query select,
-.calc-query input { font-size: 10.5px; }
-.calc-query #calc-scope { width: 7.2em; }
-.calc-query #calc-span-value { width: 4.2em; }
-.calc-query #calc-span-unit { width: 4.2em; }
-.calc-query #calc-target { width: 6.2em; }
-.calc-query #calc-mode { width: 5.2em; }
-.calc-query #calc-error { width: 4.2em; }
+.lab-light-fields label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  white-space: nowrap;
+}
+.lab-light-fields :is(label > select, label > input[type="number"]) { margin: 0; }
+.lab-light-fields select { width: auto; }
+#lab-light-altitude { width: 4.4em; }
+.lab-light-actions { margin-top: 7px; }
+#lab-light-reference { color: var(--ink-dim); }
+#lab-light-region { margin-inline-start: auto; white-space: nowrap; }
+#calculator-window {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(880px, calc(100vw - 16px));
+  min-width: 0;
+  min-height: 0;
+  max-height: min(650px, calc(100dvh - 16px));
+}
+#calculator-window .sky-head { cursor: default; }
+.calculator-body { min-height: 0; overflow: auto; padding: 8px; }
+.calculator-body .feature-toolbar { padding: 0 0 6px; border: 0; background: none; }
+.calculator-body .calc-landform-controls { padding-block: 5px; }
+.calculator-body .calc-table-wrap { max-height: min(44dvh, 360px); }
+
+.terminator-filter { display: grid; gap: 3px; margin-top: 3px; }
+.terminator-filter input { width: 4.4em; }
+.terminator-filter select { width: min(100%, 235px); }
 .calc-word { color: var(--ink-dim); }
 .calc-error.disabled { opacity: .55; }
 .calc-error {
@@ -3000,30 +2942,13 @@ h2 .mini.curve-open:hover {
   color: var(--ink-dim);
   font-size: 10.5px;
 }
-@media (max-width: 900px) {
-  .calc-body { grid-template-columns: minmax(0, 1fr); overflow: auto; }
-  .calc-left { overflow: visible; }
-  .calc-splitter { display: none; }
-}
 /* ── 裸眼3D：上信息/操作，下图片，右下保存 ─────────────────────────── */
 .naked-eye-top {
   flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 4px;
-  padding: 5px 8px;
   border-bottom: 1px solid var(--line);
   background: var(--panel-2);
 }
-.naked-eye-controls {
-  flex: 1 1 auto;
-  display: flex;
-  align-items: flex-end;
-  flex-wrap: wrap;
-  gap: 5px 10px;
-}
-.naked-eye-controls > label { font-size: 10.5px; margin: 0; }
+.naked-eye-top .feature-toolbar { border-bottom: 0; }
 .naked-eye-info {
   flex: 1 1 auto;
   min-width: 0;
@@ -3031,6 +2956,7 @@ h2 .mini.curve-open:hover {
   flex-direction: column;
   align-items: stretch;
   gap: 1px;
+  padding: 0 9px 5px;
   color: var(--ink-dim);
   font-size: 10px;
 }
@@ -3063,20 +2989,10 @@ h2 .mini.curve-open:hover {
   font-size: 10.5px;
   white-space: nowrap;
 }
-.naked-eye-controls input,
-.naked-eye-controls select,
-.naked-eye-controls button {
-  height: 28px;
-  box-sizing: border-box;
-}
-.naked-eye-controls input[type="datetime-local"] { width: 11.4em; }
-.naked-eye-controls input[type="number"] { width: 5.2em; }
-.naked-eye-controls select { max-width: 15em; }
+.naked-eye-top .feature-toolbar select { max-width: 15em; }
 .naked-eye-generate {
   flex: 0 0 auto;
-  min-width: 104px;
-  margin-left: auto;
-  padding: 0 12px;
+  padding-inline: 10px;
   border: 1px solid var(--accent);
   border-radius: 5px;
   font-size: 11.5px;
@@ -3134,20 +3050,15 @@ h2 .mini.curve-open:hover {
   color: var(--ink-dim);
   font-size: 10.5px;
 }
-.experiment-controls { flex-wrap: wrap; align-items: flex-end; }
-.experiment-controls > label { font-size: 10.5px; }
-.experiment-controls input[type="datetime-local"] { width: 11.4em; }
 .experiment-mark-pick select { max-width: 10.5em; }
+.feature-toolbar :is(#experiment-lon, #experiment-lat, #birthday-lon, #birthday-lat) { width: 6.5em; }
 .experiment-range-bar {
   display: flex;
   align-items: flex-end;
   flex-wrap: wrap;
   gap: 6px 12px;
-  /* The nudge ladder sits directly under the second control row; without a
-     little breathing room its buttons touch that row's border. */
   padding: 4px 8px 4px;
 }
-.experiment-step-wrap,
 .experiment-range {
   display: flex;
   align-items: flex-end;
@@ -3271,26 +3182,6 @@ h2 .mini.curve-open:hover {
 
 /* 生日那天的月亮：按计算器布局，左信息 / 中双图 / 右信息。 */
 .experiment-birthday { overflow: hidden; }
-.birthday-top,
-.birthday-preview-controls {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: flex-end;
-  flex-wrap: wrap;
-  gap: 5px 8px;
-  padding: 6px 9px;
-  border-bottom: 1px solid var(--line);
-  background: var(--panel-2);
-}
-.birthday-preview-controls { align-items: center; padding-top: 4px; padding-bottom: 4px; }
-.birthday-top label,
-.birthday-preview-controls label {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 10.5px;
-}
-.birthday-preview-controls input[type="number"] { width: 52px; }
 .birthday-body {
   --birthday-left: 18%;
   --birthday-right: 18%;
@@ -3424,8 +3315,6 @@ h2 .mini.curve-open:hover {
   word-break: keep-all !important;
   writing-mode: horizontal-tb !important;
 }
-.birthday-top label,
-.birthday-preview-controls label { white-space: nowrap; }
 
 /* 生日读数用逐行 flex，而不是 dl 栅格：中文标签在任何窄栏都不会竖排。 */
 .birthday-readout { display: flex; flex-direction: column; gap: 2px; }
@@ -3454,4 +3343,18 @@ h2 .mini.curve-open:hover {
   color: var(--ink);
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+#resolution-toast {
+  position: fixed;
+  z-index: 110;
+  left: 50%;
+  bottom: max(24px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  padding: 8px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
+  pointer-events: none;
 }

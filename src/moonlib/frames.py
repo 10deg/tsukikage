@@ -17,7 +17,7 @@ Two families of quantities are deliberately kept apart:
 from __future__ import annotations
 
 import math
-from typing import NamedTuple, Optional, Sequence
+from typing import NamedTuple, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -33,6 +33,9 @@ __all__ = [
     "geometric_state",
     "observer_bf",
     "observer_j2000",
+    "observer_zenith",
+    "earth_fixed_frame",
+    "lunar_fixed_frame",
     "az_el",
     "moon_elevation_deg",
     "apparent_radec",
@@ -50,6 +53,7 @@ __all__ = [
     "sub_observer_point",
     "surface_intercept",
     "observer_direction_moon_frame",
+    "observer_position_moon_frame",
     "moon_observer_range_km",
     "body_position_moon_frame",
     "position_from_earth",
@@ -200,10 +204,26 @@ def parallactic_angle(
 # ---------------------------------------------------------------------------
 # observer position
 # ---------------------------------------------------------------------------
+def earth_fixed_frame(et: float) -> str:
+    """Use measured/predicted Earth orientation where the binary PCK covers ET."""
+    if any(start <= et <= end for start, end in kernel_session().earth_orientation_coverage):
+        return "ITRF93"
+    return "IAU_EARTH"
+
+
+def lunar_fixed_frame(et: float, *, earliest_et: Optional[float] = None) -> str:
+    """Use the DEM's mean-Earth frame where the lunar binary PCK covers it."""
+    start_et = et if earliest_et is None else earliest_et
+    if any(start <= start_et <= et <= end
+           for start, end in kernel_session().lunar_orientation_coverage):
+        return "MOON_ME"
+    return "IAU_MOON"
+
+
 def observer_bf(
     observer: Observer, constants: Optional[SpiceConstants] = None
 ) -> np.ndarray:
-    """Observer position in the Earth body-fixed ``IAU_EARTH`` frame (km)."""
+    """Observer position in terrestrial coordinates on the reference ellipsoid (km)."""
     if constants is None:
         constants = kernel_session().constants
     return np.asarray(
@@ -218,20 +238,29 @@ def observer_bf(
     )
 
 
-def body_fixed_from_j2000(et: float, frame: str = "IAU_EARTH") -> np.ndarray:
+def observer_zenith(observer: Observer) -> np.ndarray:
+    """Local geodetic up direction in the same terrestrial frame as the site."""
+    return spherical_to_vector(observer.lat, observer.lon)
+
+
+def body_fixed_from_j2000(et: float, frame: Optional[str] = None) -> np.ndarray:
     """Rotation matrix taking ``J2000`` vectors into a body-fixed frame."""
+    if frame is None:
+        frame = earth_fixed_frame(et)
     return np.asarray(spice.pxform("J2000", frame, et), dtype=float)
 
 
-def j2000_from_body_fixed(et: float, frame: str = "IAU_EARTH") -> np.ndarray:
+def j2000_from_body_fixed(et: float, frame: Optional[str] = None) -> np.ndarray:
     """Rotation matrix taking body-fixed vectors into ``J2000``."""
+    if frame is None:
+        frame = earth_fixed_frame(et)
     return np.asarray(spice.pxform(frame, "J2000", et), dtype=float)
 
 
 def observer_j2000(et: float, observer: Observer) -> np.ndarray:
     """Observer position in ``J2000`` (km), including Earth orientation."""
     return np.asarray(
-        spice.mxv(j2000_from_body_fixed(et, "IAU_EARTH"), observer_bf(observer)),
+        spice.mxv(j2000_from_body_fixed(et), observer_bf(observer)),
         dtype=float,
     )
 
@@ -258,14 +287,7 @@ def apparent_position(
     *,
     abcorr: str = "LT+S",
 ) -> np.ndarray:
-    """Apparent position vector of *body* (km), light time and aberration on.
-
-    The companion to :func:`geometric_position`: callers that difference this
-    with an observer's own position (the scanning code that looks for Moon-
-    planet passages, for one) get the same apparent geometry
-    :func:`topocentric_vector` would give, without repeating the observer's
-    frame rotation for every body.
-    """
+    """Apparent position of *body* (km), corrected for the specified *center*."""
     position, _ = spice.spkpos(body, et, frame, abcorr, center)
     return np.asarray(position, dtype=float)
 
@@ -287,19 +309,31 @@ def topocentric_vector(
     observer: Observer,
     *,
     abcorr: str = "LT+S",
-) -> tuple:
+) -> Tuple[np.ndarray, float]:
     """Topocentric vector to *body* and its light time.
 
-    The apparent (``LT+S``) geocentric position is combined with the
-    observer's ``J2000`` position.  SPICE cannot apply an aberration correction
-    *to a topocentric observer* without an SPK for the site, so this is the
-    standard geocentric-apparent-minus-observer construction; it is exact to
-    well below the arcsecond for the Moon and the Sun.
+    SPICE evaluates light time and stellar aberration at the site, including
+    the station's velocity from the rotating terrestrial frame.
     """
-    position, light_time = spice.spkpos(body, et, "J2000", abcorr, "EARTH")
-    return np.asarray(position, dtype=float) - observer_j2000(et, observer), float(
-        light_time
+    return _topocentric_from_site(
+        body, et, observer_bf(observer), earth_fixed_frame(et), abcorr=abcorr
     )
+
+
+def _topocentric_from_site(
+    body: str,
+    et: float,
+    site: np.ndarray,
+    frame: str,
+    *,
+    abcorr: str = "LT+S",
+    out_frame: str = "J2000",
+) -> Tuple[np.ndarray, float]:
+    """Same calculation for a previously resolved station and frame."""
+    state, light_time = spice.spkcpo(
+        body, et, out_frame, "OBSERVER", abcorr, site, "EARTH", frame
+    )
+    return np.asarray(state[:3], dtype=float), float(light_time)
 
 
 def az_el(
@@ -311,27 +345,25 @@ def az_el(
 ) -> AzEl:
     """Topocentric azimuth/elevation of *body*.
 
-    Uses SPICE ``azlcpo`` with the ellipsoid surface normal as the local
-    zenith, which folds in polar motion, precession and nutation through the
-    high-precision Earth orientation kernel.  Geometry only: no atmospheric
-    refraction is applied (the caller adds the rise/set convention).
+    The station-corrected SPICE vector is resolved along the local geodetic
+    axes. The observer's longitude defines north and east at the poles.
+    The elevation is airless (the caller adds the rise/set convention).
     """
-    state, _ = spice.azlcpo(
-        "ELLIPSOID",
-        body,
-        et,
-        abcorr,
-        False,  # azimuth clockwise from north (navigation convention)
-        True,  # elevation positive above the horizon
-        observer_bf(observer),
-        "EARTH",
-        "IAU_EARTH",
+    frame = earth_fixed_frame(et)
+    vector, light_time = _topocentric_from_site(
+        body, et, observer_bf(observer), frame, abcorr=abcorr, out_frame=frame
     )
+    longitude = math.radians(observer.lon)
+    east = np.array([-math.sin(longitude), math.cos(longitude), 0.0])
+    up = observer_zenith(observer)
+    northward = float(np.dot(vector, np.cross(up, east)))
+    eastward = float(np.dot(vector, east))
+    upward = float(np.dot(vector, up))
     return AzEl(
-        azimuth_deg=math.degrees(float(state[1])) % 360.0,
-        elevation_deg=math.degrees(float(state[2])),
-        range_km=float(state[0]),
-        light_time_s=0.0,
+        azimuth_deg=math.degrees(math.atan2(eastward, northward)) % 360.0,
+        elevation_deg=math.degrees(math.atan2(upward, math.hypot(eastward, northward))),
+        range_km=float(np.linalg.norm(vector)),
+        light_time_s=0.0 if abcorr.upper() == "NONE" else float(light_time),
     )
 
 
@@ -406,27 +438,27 @@ def observer_direction_moon_frame(
     than for the Earth's centre.  The difference is the topocentric parallax,
     up to about 0.95 deg, which is exactly the libration a ground-based
     observer sees rather than the geocentric value.
-
-    SPICE cannot apply an aberration correction to a topocentric observer
-    without an SPK for the site, so the apparent (``LT+S``) geocentric Moon
-    position is differenced with the observer's ``J2000`` position and the
-    result rotated into ``MOON_ME``.  The residual is well below an arcsecond.
     """
-    moon_position, _ = spice.spkpos("MOON", et, "J2000", abcorr, "EARTH")
-    to_observer = observer_j2000(et, observer) - np.asarray(moon_position, dtype=float)
-    body_fixed = np.asarray(
-        spice.mxv(body_fixed_from_j2000(et, "MOON_ME"), to_observer), dtype=float
-    )
+    body_fixed = observer_position_moon_frame(et, observer, abcorr=abcorr)
     return body_fixed / float(np.linalg.norm(body_fixed))
+
+
+def observer_position_moon_frame(
+    et: float, observer: Observer, *, abcorr: str = "LT+S"
+) -> np.ndarray:
+    """Topocentric camera vector in the ``MOON_ME`` frame of the render epoch."""
+    moon_vector, _ = topocentric_vector("MOON", et, observer, abcorr=abcorr)
+    return np.asarray(
+        spice.mxv(body_fixed_from_j2000(et, "MOON_ME"), -moon_vector), dtype=float
+    )
 
 
 def moon_observer_range_km(
     et: float, observer: Observer, *, abcorr: str = "LT+S"
 ) -> float:
     """Topocentric distance to the Moon's centre (km)."""
-    moon_position, _ = spice.spkpos("MOON", et, "J2000", abcorr, "EARTH")
-    to_observer = observer_j2000(et, observer) - np.asarray(moon_position, dtype=float)
-    return float(np.linalg.norm(to_observer))
+    moon_vector, _ = topocentric_vector("MOON", et, observer, abcorr=abcorr)
+    return float(np.linalg.norm(moon_vector))
 
 
 def body_position_moon_frame(
